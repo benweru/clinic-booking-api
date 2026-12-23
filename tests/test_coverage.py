@@ -83,6 +83,29 @@ def test_sole_doctor_time_off_rejected_with_409_and_nothing_persisted(
     assert count == 0
 
 
+def test_recurring_coverage_still_checks_dates_that_already_have_time_off(
+    db_session: Session,
+) -> None:
+    # Time-off dates are outside the weekly template, so coverage must re-check them.
+    add_time_off(
+        db_session,
+        doctor_id=DOCTOR_B_ID,
+        start_time=datetime(2027, 1, 6, 8, 0, tzinfo=NAIROBI_TZ),
+        end_time=datetime(2027, 1, 6, 16, 0, tzinfo=NAIROBI_TZ),
+        reason="Annual leave",
+        now=FROZEN_NOW,
+    )
+    _verify_recurring_week_coverage(db_session)
+
+    # Dr. E is now the only Wednesday 08:00-16:00 cover. Dropping that shift must fail.
+    with pytest.raises(ConflictError):
+        replace_working_hours(
+            db_session,
+            DOCTOR_E_ID,
+            [(d, 480, 960) for d in (3, 4, 5, 6)],  # dropped Wednesday (weekday=2)
+        )
+
+
 def test_redundant_time_off_allowed_then_second_doctor_rejected(db_session: Session) -> None:
     # Wednesday 2027-01-06 08:00-16:00 is covered by BOTH Dr. B and Dr. E
     to = add_time_off(

@@ -8,11 +8,18 @@
 #   DATABASE_URL    empty database, as reached from inside DOCKER_NETWORK
 #   DOCKER_NETWORK  user-defined Docker network the database is on
 # Optional: API_PORT (host port, default 8000), LOG_DIR (default ./image-logs)
+# Nightly overrides: BOOKING_RACE_REPEATS (default 1), SCHEMATHESIS_SEED,
+# SCHEMATHESIS_MAX_EXAMPLES. Unset Schemathesis values keep ci/schemathesis.toml.
 set -euo pipefail
 
 : "${IMAGE:?}" "${EXPECTED_SHA:?}" "${DATABASE_URL:?}" "${DOCKER_NETWORK:?}"
 api_port=${API_PORT:-8000}
 log_dir=${LOG_DIR:-image-logs}
+race_repeats=${BOOKING_RACE_REPEATS:-1}
+if ! [[ $race_repeats =~ ^[1-9][0-9]*$ ]]; then
+  echo "BOOKING_RACE_REPEATS must be a positive integer, got '${race_repeats}'" >&2
+  exit 2
+fi
 cd "$(dirname "$0")/.."
 . ci/tools.env
 
@@ -62,7 +69,11 @@ echo "== Seed"
 docker exec "$name" python -m app.db.seed
 
 echo "== Booking race: exactly one 201, the rest 409, then an idempotent replay"
-python3 scripts/demo_concurrency.py --base-url "$base" --requests 20
+echo "Repeating the race ${race_repeats} time(s)"
+for race in $(seq 1 "$race_repeats"); do
+  echo "-- race ${race}/${race_repeats}"
+  python3 scripts/demo_concurrency.py --base-url "$base" --requests 20
+done
 
 echo "== Book a few appointments for the fuzzer to reschedule"
 doctor=3007318e-9156-5f48-8588-beee7b872399
@@ -89,11 +100,22 @@ jq -c --arg d "$doctor" --arg p "$patient" \
   done
 
 echo "== Fuzz the API against its OpenAPI schema"
+schemathesis_args=(run "http://${name}:8000/openapi.json")
+if [ -n "${SCHEMATHESIS_SEED:-}" ]; then
+  echo "Schemathesis seed: ${SCHEMATHESIS_SEED}"
+  schemathesis_args+=(--seed "$SCHEMATHESIS_SEED")
+else
+  echo "Schemathesis seed: value from ci/schemathesis.toml"
+fi
+if [ -n "${SCHEMATHESIS_MAX_EXAMPLES:-}" ]; then
+  echo "Schemathesis max examples: ${SCHEMATHESIS_MAX_EXAMPLES}"
+  schemathesis_args+=(--max-examples "$SCHEMATHESIS_MAX_EXAMPLES")
+fi
 docker run --rm --network "$DOCKER_NETWORK" \
   --env FUZZ_BOOKING_DATE --env FUZZ_TIME_OFF_START --env FUZZ_TIME_OFF_END \
   --volume "$PWD/ci/schemathesis.toml:/config/schemathesis.toml:ro" \
   "$SCHEMATHESIS_IMAGE" --config-file /config/schemathesis.toml \
-  run "http://${name}:8000/openapi.json" 2>&1 | tee "$log_dir/schemathesis.log"
+  "${schemathesis_args[@]}" 2>&1 | tee "$log_dir/schemathesis.log"
 
 echo "== Check the server survived"
 [ "$(docker inspect --format '{{.State.Running}}' "$name")" = true ] || fail "container died"
