@@ -2,8 +2,8 @@
 
 A concurrency-safe REST API for a 24/7 clinic appointment booking system built with **FastAPI**, **PostgreSQL (Neon)**, **SQLAlchemy**, and **Alembic**.
 
-> **Project Status:** Phase 3 complete (API, Migrations, Seed Data, Tests, Docker, CI/CD & Deployment Prep).  
-> **Live API:** _Pending deployment — paste Render URL here after deploying_
+> **Project Status:** Phase 3 complete (API, Migrations, Seed Data, Tests, Docker, CI/CD & Live Deployment).  
+> **Live API:** [https://clinic-booking-api-pau2.onrender.com](https://clinic-booking-api-pau2.onrender.com) ([OpenAPI Docs](https://clinic-booking-api-pau2.onrender.com/docs) · [Health](https://clinic-booking-api-pau2.onrender.com/health))
 
 ---
 
