@@ -1,0 +1,278 @@
+# Build the runtime image once, prove that exact image works, then publish it.
+#
+# The image is an OCI layout passed between jobs as an artifact. Its digest is fixed at build
+# time, and every job checks it, so what is tested, scanned, published and deployed is the same
+# image. On pull requests nothing is pushed and no job that runs has write access.
+#
+# The scripts in ci/ do the work and also run locally.
+name: Image
+
+on:
+  workflow_call:
+    outputs:
+      digest:
+        description: Digest (sha256:...) of the verified, published image. Empty on pull requests.
+        value: ${{ jobs.image-ok.outputs.digest }}
+      image:
+        description: Full reference (ghcr.io/...@sha256:...) to deploy. Empty on pull requests.
+        value: ${{ jobs.image-ok.outputs.image }}
+
+permissions: {}
+
+jobs:
+  build:
+    name: Build image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          version: v0.39.1
+          driver-opts: image=moby/buildkit:v0.35.2@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
+
+      - name: Build the linux/amd64 runtime image
+        id: build
+        run: |
+          digest=$(ci/build-image.sh "$RUNNER_TEMP/image" "$GITHUB_SHA")
+          echo "digest=$digest" >>"$GITHUB_OUTPUT"
+          echo "Built \`$digest\` from \`$GITHUB_SHA\`" >>"$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the image
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: image
+          path: ${{ runner.temp }}/image
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 3
+
+  verify:
+    name: Verify running image
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    services:
+      postgres:
+        image: postgres:16-alpine@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: clinic
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U postgres -d clinic"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+      # Lives only for this job, so the image can be run by digest before it is published.
+      registry:
+        image: registry:3@sha256:5632e29d4a6e320ed59c1a137df0eb5180f5902d27f737f7ff0e337b5c4efa04
+        ports:
+          - 5000:5000
+    env:
+      DIGEST: ${{ needs.build.outputs.digest }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download the image
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: image
+          path: ${{ runner.temp }}/image
+
+      - name: Load the image into the throwaway registry
+        run: ci/push-image.sh "$RUNNER_TEMP/image" "localhost:5000/clinic-booking-api:$GITHUB_SHA" "$DIGEST"
+
+      - name: Start, seed, race and fuzz the image
+        env:
+          DATABASE_URL: postgresql+psycopg://postgres:postgres@postgres:5432/clinic
+          DOCKER_NETWORK: ${{ job.services.postgres.network }}
+        run: |
+          IMAGE="localhost:5000/clinic-booking-api@$DIGEST" EXPECTED_SHA="$GITHUB_SHA" \
+            LOG_DIR="$RUNNER_TEMP/image-logs" ci/verify-image.sh
+
+      - name: Upload container logs
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: image-logs
+          path: ${{ runner.temp }}/image-logs
+          if-no-files-found: warn
+          overwrite: true
+          retention-days: 7
+
+  scan:
+    name: Scan image
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    env:
+      DIGEST: ${{ needs.build.outputs.digest }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download the image
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: image
+          path: ${{ runner.temp }}/image
+
+      - name: Fail on fixable high or critical vulnerabilities
+        run: |
+          ci/image-digest.sh "$RUNNER_TEMP/image" "$DIGEST"
+          ci/scan-image.sh "$RUNNER_TEMP/image" "$RUNNER_TEMP/scan"
+
+      - name: Upload the scan report
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: vulnerability-report
+          path: ${{ runner.temp }}/scan/grype.json
+          if-no-files-found: warn
+          overwrite: true
+          retention-days: 30
+
+  # Runs only after verification, so GHCR never holds an image that failed it.
+  publish:
+    name: Publish image
+    needs: [build, verify, scan]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      digest: ${{ steps.push.outputs.digest }}
+      image: ${{ steps.push.outputs.image }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download the image
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: image
+          path: ${{ runner.temp }}/image
+
+      - name: Push the verified image to GHCR
+        id: push
+        env:
+          DIGEST: ${{ needs.build.outputs.digest }}
+          GHCR_TOKEN: ${{ github.token }}
+          REPOSITORY: ghcr.io/benweru/clinic-booking-api
+        run: |
+          export DOCKER_CONFIG="$RUNNER_TEMP/docker-config"
+          mkdir -m 700 "$DOCKER_CONFIG"
+          trap 'rm -rf "$DOCKER_CONFIG"' EXIT
+          docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin <<<"$GHCR_TOKEN"
+          ci/push-image.sh "$RUNNER_TEMP/image" "$REPOSITORY:$GITHUB_SHA" "$DIGEST"
+          echo "digest=$DIGEST" >>"$GITHUB_OUTPUT"
+          echo "image=$REPOSITORY@$DIGEST" >>"$GITHUB_OUTPUT"
+          echo "Published \`$REPOSITORY@$DIGEST\`" >>"$GITHUB_STEP_SUMMARY"
+
+  attest:
+    name: SBOM and attestations
+    needs: publish
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    env:
+      DIGEST: ${{ needs.publish.outputs.digest }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download the image
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: image
+          path: ${{ runner.temp }}/image
+
+      - name: Generate the SBOM
+        run: |
+          ci/image-digest.sh "$RUNNER_TEMP/image" "$DIGEST"
+          ci/generate-sbom.sh "$RUNNER_TEMP/image" "$RUNNER_TEMP/sbom.spdx.json"
+
+      - name: Upload the SBOM
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sbom
+          path: ${{ runner.temp }}/sbom.spdx.json
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 90
+
+      # GitHub does not offer attestations for private repositories on personal plans. These
+      # are step conditions, not a job condition, so the job still succeeds while private.
+      - name: Explain missing attestations
+        if: github.event.repository.visibility != 'public'
+        run: echo "::notice title=Attestations skipped::This repository is not public, so GitHub cannot store build provenance or SBOM attestations. The SBOM is attached to this run as an artifact."
+
+      - name: Attest build provenance
+        if: github.event.repository.visibility == 'public'
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ghcr.io/benweru/clinic-booking-api
+          subject-digest: ${{ needs.publish.outputs.digest }}
+
+      - name: Attest the SBOM
+        if: github.event.repository.visibility == 'public'
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ghcr.io/benweru/clinic-booking-api
+          subject-digest: ${{ needs.publish.outputs.digest }}
+          sbom-path: ${{ runner.temp }}/sbom.spdx.json
+
+  # The only source of this workflow's outputs, so a digest is never handed out early.
+  image-ok:
+    name: Image OK
+    needs: [build, verify, scan, publish, attest]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    outputs:
+      digest: ${{ steps.gate.outputs.digest }}
+      image: ${{ steps.gate.outputs.image }}
+    steps:
+      - name: Require every job that should have run
+        id: gate
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+          ON_MAIN: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+        run: |
+          jq -r 'to_entries[] | "\(.key): \(.value.result)"' <<<"$NEEDS"
+          jq -e --arg on_main "$ON_MAIN" '
+            all(.build, .verify, .scan; .result == "success") and
+            all(.publish, .attest; .result == (if $on_main == "true" then "success" else "skipped" end))
+          ' <<<"$NEEDS" >/dev/null || { echo "::error::The image is not verified"; exit 1; }
+          jq -r '.publish.outputs | "digest=\(.digest // "")", "image=\(.image // "")"' \
+            <<<"$NEEDS" >>"$GITHUB_OUTPUT"
