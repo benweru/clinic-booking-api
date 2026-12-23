@@ -103,23 +103,23 @@ def _verify_date_coverage(db: Session, clinic_date: date) -> None:
         raise ConflictError("Clinic has no doctors to maintain 24/7 coverage")
 
     overrides_by_doc: dict[uuid.UUID, list[ScheduleOverride]] = defaultdict(list)
-    for row in (
+    for override in (
         db.execute(select(ScheduleOverride).where(ScheduleOverride.override_date == clinic_date))
         .scalars()
         .all()
     ):
-        overrides_by_doc[row.doctor_id].append(row)
+        overrides_by_doc[override.doctor_id].append(override)
 
     weekly_by_doc: dict[uuid.UUID, list[ShiftBlock]] = defaultdict(list)
-    for row in (
+    for shift in (
         db.execute(select(WorkingHours).where(WorkingHours.weekday == clinic_date.weekday()))
         .scalars()
         .all()
     ):
-        weekly_by_doc[row.doctor_id].append((row.start_minute, row.end_minute))
+        weekly_by_doc[shift.doctor_id].append((shift.start_minute, shift.end_minute))
 
     time_off_by_doc: dict[uuid.UUID, list[tuple[datetime, datetime]]] = defaultdict(list)
-    for row in (
+    for time_off in (
         db.execute(
             select(DoctorTimeOff).where(
                 DoctorTimeOff.start_time < next_day_start,
@@ -129,7 +129,7 @@ def _verify_date_coverage(db: Session, clinic_date: date) -> None:
         .scalars()
         .all()
     ):
-        time_off_by_doc[row.doctor_id].append((row.start_time, row.end_time))
+        time_off_by_doc[time_off.doctor_id].append((time_off.start_time, time_off.end_time))
 
     effective_by_doc: dict[uuid.UUID, list[ShiftBlock]] = {}
     for doc_id in doctor_ids:

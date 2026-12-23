@@ -1,0 +1,6 @@
+paths:
+  .github/workflows/ci-cd.yml:
+    ignore:
+      # actionlint 1.7.12 predates GitHub's `$/` syntax for workflows in the same commit, which
+      # zizmor requires. Remove this once https://github.com/rhysd/actionlint/issues/711 ships.
+      - '^reusable workflow call "\$/\.github/workflows/[a-z-]+\.yml" at "uses" is not following the format'

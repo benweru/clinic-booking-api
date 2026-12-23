@@ -363,7 +363,7 @@ def _patient_history_stmt(
     limit: int,
     cursor_pos: tuple[datetime, uuid.UUID] | None = None,
     status_filter: str | None = None,
-) -> Select[tuple[Appointment]]:
+) -> Select[Appointment]:
     stmt = select(Appointment).where(Appointment.patient_id == patient_id)
     if status_filter is not None:
         stmt = stmt.where(Appointment.status == status_filter)
