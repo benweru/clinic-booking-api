@@ -1,4 +1,5 @@
 import threading
+import time
 import uuid
 from collections.abc import Generator
 from concurrent.futures import ThreadPoolExecutor
@@ -9,7 +10,7 @@ from sqlalchemy import event, func, select
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.api.deps import get_db, get_now
-from app.core.errors import ConflictError
+from app.core.errors import ConflictError, RuleViolationError
 from app.core.time import NAIROBI_TZ
 from app.db.seed import DOCTOR_B_ID, DOCTOR_E_ID, PATIENT_1_ID, PATIENT_2_ID
 from app.main import create_app
@@ -222,3 +223,51 @@ def test_concurrent_time_off_keeps_one_doctor(
     with test_session_factory() as db:
         count = db.execute(select(func.count()).select_from(DoctorTimeOff)).scalar_one()
         assert count == 1
+
+
+def test_concurrent_booking_and_time_off_serialize_cleanly(
+    test_session_factory: sessionmaker[Session],
+) -> None:
+    # Wednesday 2027-01-06 08:00-12:00 has both Dr. B and Dr. E on shift, so Dr. B's
+    # time off is allowed. Hold the exclusive advisory lock inside add_time_off while
+    # book_appointment starts; pg_advisory_xact_lock_shared must block the booking until
+    # add_time_off commits, so validate_slot sees the time off and returns 422.
+    slot_start = datetime(2027, 1, 6, 10, 0, tzinfo=NAIROBI_TZ)
+    to_start = datetime(2027, 1, 6, 8, 0, tzinfo=NAIROBI_TZ)
+    to_end = datetime(2027, 1, 6, 12, 0, tzinfo=NAIROBI_TZ)
+    time_off_locked = threading.Event()
+
+    def _time_off_before_flush(session: Session, _flush_context, _instances) -> None:
+        if any(isinstance(obj, DoctorTimeOff) for obj in session.new):
+            time_off_locked.set()
+            time.sleep(0.15)
+
+    def _time_off_worker() -> int:
+        with test_session_factory() as db:
+            event.listen(db, "before_flush", _time_off_before_flush)
+            try:
+                add_time_off(db, DOCTOR_B_ID, to_start, to_end, "Approved leave")
+                return 201
+            finally:
+                event.remove(db, "before_flush", _time_off_before_flush)
+
+    def _booking_worker() -> int:
+        assert time_off_locked.wait(timeout=10)
+        with test_session_factory() as db:
+            try:
+                book_appointment(db, DOCTOR_B_ID, PATIENT_1_ID, slot_start, FROZEN_NOW)
+                return 201
+            except RuleViolationError:
+                return 422
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f_time_off = pool.submit(_time_off_worker)
+        f_booking = pool.submit(_booking_worker)
+        time_off_status = f_time_off.result(timeout=15)
+        booking_status = f_booking.result(timeout=15)
+
+    assert time_off_status == 201
+    assert booking_status == 422
+    with test_session_factory() as db:
+        booked_count = db.execute(select(func.count()).select_from(Appointment)).scalar_one()
+        assert booked_count == 0

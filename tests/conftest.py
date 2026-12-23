@@ -100,8 +100,9 @@ def clean_db(test_engine: Engine, test_session_factory: sessionmaker[Session]) -
             )
         conn.execute(
             text(
-                "TRUNCATE TABLE appointments, doctor_time_off, schedule_overrides, "
-                "working_hours, clinic_holidays, patients, doctors RESTART IDENTITY CASCADE"
+                "TRUNCATE TABLE idempotency_keys, appointments, doctor_time_off, "
+                "schedule_overrides, working_hours, clinic_holidays, patients, doctors "
+                "RESTART IDENTITY CASCADE"
             )
         )
     with test_session_factory() as db:

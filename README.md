@@ -2,8 +2,8 @@
 
 A concurrency-safe REST API for a 24/7 clinic appointment booking system built with **FastAPI**, **PostgreSQL (Neon)**, **SQLAlchemy**, and **Alembic**.
 
-> **Project Status:** Phase 3 complete (API, Migrations, Seed Data, Tests, Docker, CI/CD & Live Deployment).  
-> **Live API:** [https://clinic-booking-api-pau2.onrender.com](https://clinic-booking-api-pau2.onrender.com) ([OpenAPI Docs](https://clinic-booking-api-pau2.onrender.com/docs) · [Health](https://clinic-booking-api-pau2.onrender.com/health))
+> **Project Status:** Phase 4 complete (API, Migrations, Seed Data, Production Hardening, Observability, Tests, Docker, CI/CD & Live Deployment).  
+> **Live API:** [https://clinic-booking-api-pau2.onrender.com](https://clinic-booking-api-pau2.onrender.com) ([OpenAPI Docs](https://clinic-booking-api-pau2.onrender.com/docs) · [Health](https://clinic-booking-api-pau2.onrender.com/health) · [Readiness](https://clinic-booking-api-pau2.onrender.com/health/ready))
 
 ---
 
@@ -11,7 +11,8 @@ A concurrency-safe REST API for a 24/7 clinic appointment booking system built w
 
 - **API & Validation:** Python 3.12, FastAPI, Pydantic
 - **Database & Migrations:** PostgreSQL 16 (Neon in production), SQLAlchemy, Alembic
-- **Testing & Quality:** pytest (53 tests against PostgreSQL, including concurrency tests), Ruff
+- **Testing & Quality:** pytest (PostgreSQL-backed suite, including multi-threaded concurrency & idempotency tests), Ruff
+- **Observability:** Pure ASGI `X-Request-ID` propagation, single-line structured JSON request logging, `/health` liveness + `/health/ready` DB readiness probe
 - **Infrastructure & CI/CD:** Docker, Docker Compose, GitHub Actions, Render
 
 ---
@@ -22,12 +23,12 @@ The full architectural specification — including ERD, table constraints, SQL i
 
 ### Core Architecture Highlights
 
-- **Data Models:** `Doctor`, `WorkingHours` (local clinic minutes `0..1440` to represent 24/7 shifts cleanly including `23:30–24:00`), `ClinicHoliday`, `ScheduleOverride`, `DoctorTimeOff`, `Patient`, and `Appointment` (`booked` / `cancelled`, soft cancellation with reason & timestamp).
+- **Data Models:** `Doctor`, `WorkingHours` (local clinic minutes `0..1440` to represent 24/7 shifts cleanly including `23:30–24:00`), `ClinicHoliday`, `ScheduleOverride`, `DoctorTimeOff`, `Patient`, `Appointment` (`booked` / `cancelled`, soft cancellation with reason & timestamp), and `IdempotencyKey` (Stripe-style retry storage).
 - **Timezone & Slot Discipline (`Africa/Nairobi`):** Rejects naive datetimes (`422`), stores UTC instants in PostgreSQL `TIMESTAMPTZ`, enforces strict 30-minute grid alignment (rejecting misaligned times like `09:10`), and enforces a **1-hour minimum notice** window consistently across availability, booking, and rescheduling.
-- **Race-Condition-Safe Booking:** Uses PostgreSQL partial unique indexes on `(doctor_id, start_time) WHERE status = 'booked'` (`uq_doctor_slot_booked`) and `(patient_id, start_time) WHERE status = 'booked'` (`uq_patient_slot_booked`). Concurrent inserts serialize cleanly at the database index layer (`UniqueViolation` → `409 Conflict`), while cancelled rows drop out of the index so slots immediately become bookable again without deleting history.
-- **24/7 Minimum-1-Doctor Coverage:** Supports all public holidays (`ClinicHoliday`), date overrides (`ScheduleOverride`), and doctor leave (`DoctorTimeOff`), while enforcing that **at least one doctor is always on shift** for every 30-minute slot of every day (serialized via a transaction-scoped advisory lock on schedule reductions).
+- **Race-Condition-Safe Booking & Idempotency:** Uses PostgreSQL partial unique indexes on `(doctor_id, start_time) WHERE status = 'booked'` (`uq_doctor_slot_booked`) and `(patient_id, start_time) WHERE status = 'booked'` (`uq_patient_slot_booked`). Concurrent inserts serialize cleanly at the database index layer (`UniqueViolation` → `409 Conflict`), while cancelled rows drop out of the index so slots immediately become bookable again without deleting history. Optional `Idempotency-Key` headers on `POST /appointments` safely replay `201` responses (with `Idempotency-Replayed: true`) on network retries and reject key reuse with mismatched payloads (`409`).
+- **24/7 Minimum-1-Doctor Coverage:** Supports all public holidays (`ClinicHoliday`), date overrides (`ScheduleOverride`), and doctor leave (`DoctorTimeOff` via `POST /doctors/{id}/time-off`), while enforcing that **at least one doctor is always on shift** for every 30-minute slot of every day (serialized via a transaction-scoped advisory lock on schedule reductions).
 - **Dynamic Availability & Atomic Mutations:** Availability is computed dynamically per request over half-open Nairobi midnight bounds `[day_start, next_day_start)` rather than pre-generating slot tables. Cancellations and reschedules lock the target row with `SELECT ... FOR UPDATE` inside a single transaction so failures leave the original booking untouched.
-- **Day-1 Scalability Foundations:** Index reuse for availability and upcoming patient bookings, capped `limit`/`offset` pagination, data-driven doctor onboarding (no hard-coded doctor limit), and separate Neon pooled (`DATABASE_URL`) and direct (`DIRECT_DATABASE_URL`) connection support.
+- **Production Observability:** Every HTTP response (including `404`, `422`, and unhandled `500` errors) carries an `X-Request-ID` header and emits a single structured JSON log line to stdout (excluding query strings, bodies, and `Idempotency-Key` values). `/health` provides fast DB-free liveness checks while `/health/ready` verifies PostgreSQL connectivity (`200` / `503`).
 
 ---
 
@@ -35,13 +36,18 @@ The full architectural specification — including ERD, table constraints, SQL i
 
 | Method | Endpoint | Purpose |
 | --- | --- | --- |
-| `GET` | `/health` | Service health check |
+| `GET` | `/health` | Fast DB-free liveness check (`200 {"status": "ok"}`) |
+| `GET` | `/health/ready` | Database readiness probe (`SELECT 1` → `200` ready / `503` unavailable) |
 | `GET` | `/docs` | Interactive OpenAPI / Swagger documentation |
+| `GET` | `/doctors` | List all doctors with their recurring weekly shifts (2 queries, no N+1) |
 | `GET` | `/doctors/{id}/availability?date=YYYY-MM-DD` | Available 30-minute slots for a doctor on a given date |
-| `POST` | `/appointments` | Book a 30-minute appointment slot |
+| `POST` | `/doctors/{id}/time-off` | Record doctor leave while enforcing the 24/7 minimum-1-doctor coverage guard (`409` if unstaffed) |
+| `POST` | `/patients` | Register a new patient (`409` on duplicate case-insensitive email) |
+| `GET` | `/patients/{id}/appointments` | Paginated upcoming booked appointments sorted by `start_time` |
+| `GET` | `/clinic/holidays?year=YYYY` | List Kenyan public holidays for a year (defaults to current Nairobi year) |
+| `POST` | `/appointments` | Book a 30-minute slot (supports optional `Idempotency-Key` header for safe retries) |
 | `PATCH` | `/appointments/{id}/cancel` | Soft-cancel a booking with a required reason |
 | `PATCH` | `/appointments/{id}/reschedule` | Atomically move an active booking to a new slot/doctor |
-| `GET` | `/patients/{id}/appointments` | Paginated upcoming booked appointments sorted by `start_time` |
 
 ---
 
@@ -58,7 +64,7 @@ docker compose up -d --build --wait
 # Seed the 5 doctors (24/7 roster), sample patients, and Kenyan public holidays (idempotent)
 docker compose exec api python -m app.db.seed
 
-# Run the full 53-test pytest suite inside Docker against clinic_test
+# Run the full pytest suite inside Docker against clinic_test
 docker compose --profile test run --rm test
 
 # Tear down and wipe the local database volume when needed
@@ -113,31 +119,60 @@ PATIENT_ID="1cb627d3-0c66-5d0f-a8a4-5820da783abe"
 # Compute the next Monday in Africa/Nairobi (guaranteed >= 1 day in the future)
 DATE=$(python3 -c "from datetime import datetime, timedelta; from zoneinfo import ZoneInfo; d = datetime.now(ZoneInfo('Africa/Nairobi')).date(); print((d + timedelta(days=(7 - d.weekday()) or 7)).isoformat())")
 
-# 1. Health check
+# 1. Liveness and database readiness checks
 curl -s http://127.0.0.1:8000/health
+curl -s http://127.0.0.1:8000/health/ready
 
-# 2. Check Dr. Brian's available 30-minute slots on that Monday
+# 2. Discover doctors and their 24/7 shifts
+curl -s http://127.0.0.1:8000/doctors
+
+# 3. Check Dr. Brian's available 30-minute slots on that Monday
 curl -s "http://127.0.0.1:8000/doctors/${DOCTOR_ID}/availability?date=${DATE}"
 
-# 3. Book a 10:00 EAT (+03:00) slot and capture the appointment ID
+# 4. Book a 10:00 EAT (+03:00) slot with an Idempotency-Key
+IDEM_KEY="booking-${DATE}-grace-1000"
 APPT_ID=$(curl -s -X POST http://127.0.0.1:8000/appointments \
   -H "Content-Type: application/json" \
+  -H "Idempotency-Key: ${IDEM_KEY}" \
   -d "{\"doctor_id\":\"${DOCTOR_ID}\",\"patient_id\":\"${PATIENT_ID}\",\"start_time\":\"${DATE}T10:00:00+03:00\"}" \
   | python3 -c "import sys, json; print(json.load(sys.stdin)['id'])")
 echo "Booked appointment: ${APPT_ID}"
 
-# 4. List Grace's upcoming booked appointments
+# 5. Safely replay the exact same request (returns 201 + Idempotency-Replayed: true + same ID)
+curl -i -s -X POST http://127.0.0.1:8000/appointments \
+  -H "Content-Type: application/json" \
+  -H "Idempotency-Key: ${IDEM_KEY}" \
+  -d "{\"doctor_id\":\"${DOCTOR_ID}\",\"patient_id\":\"${PATIENT_ID}\",\"start_time\":\"${DATE}T10:00:00+03:00\"}"
+
+# 6. List Grace's upcoming booked appointments
 curl -s "http://127.0.0.1:8000/patients/${PATIENT_ID}/appointments"
 
-# 5. Reschedule the booking to 10:30 EAT (+03:00)
+# 7. Reschedule the booking to 10:30 EAT (+03:00)
 curl -s -X PATCH "http://127.0.0.1:8000/appointments/${APPT_ID}/reschedule" \
   -H "Content-Type: application/json" \
   -d "{\"start_time\":\"${DATE}T10:30:00+03:00\"}"
 
-# 6. Soft-cancel the appointment with a reason
+# 8. Soft-cancel the appointment with a reason
 curl -s -X PATCH "http://127.0.0.1:8000/appointments/${APPT_ID}/cancel" \
   -H "Content-Type: application/json" \
   -d '{"reason":"Schedule conflict"}'
+
+# 9. Request doctor time off (returns 201 when another doctor covers the shift, 409 if clinic would be unstaffed)
+curl -s -X POST "http://127.0.0.1:8000/doctors/${DOCTOR_ID}/time-off" \
+  -H "Content-Type: application/json" \
+  -d "{\"start_time\":\"${DATE}T08:00:00+03:00\",\"end_time\":\"${DATE}T12:00:00+03:00\",\"reason\":\"Conference\"}"
+```
+
+### Live Concurrency & Idempotency Demo
+
+Run the zero-dependency stdlib demo script against your local stack or the live Render deployment. It fires `N` simultaneous booking requests for the same doctor and slot using a `threading.Barrier(N)`, verifies `1x 201 Created` and `(N-1)x 409 Conflict`, replays the winning `Idempotency-Key` to verify `Idempotency-Replayed: true`, and cancels the booked slot in `finally`:
+
+```bash
+# Against local Docker Compose / uvicorn
+BASE_URL=http://127.0.0.1:8000 python3 scripts/demo_concurrency.py
+
+# Against the live Render deployment (waits for Render Free cold start automatically)
+python3 scripts/demo_concurrency.py --base-url https://clinic-booking-api-pau2.onrender.com --requests 5
 ```
 
 ---
@@ -146,7 +181,7 @@ curl -s -X PATCH "http://127.0.0.1:8000/appointments/${APPT_ID}/cancel" \
 
 ### GitHub Actions Pipeline (`.github/workflows/ci-cd.yml`)
 
-- **On every Pull Request to `main`:** Spins up a PostgreSQL 16 service container, creates `clinic_test`, runs `ruff check .` and `ruff format --check .`, applies `alembic upgrade head` + `alembic check`, runs `python -m app.db.seed`, and executes the full 53-test `pytest` suite.
+- **On every Pull Request to `main`:** Spins up a PostgreSQL 16 service container, creates `clinic_test`, runs `ruff check .` and `ruff format --check .`, applies `alembic upgrade head` + `alembic check`, runs `python -m app.db.seed`, and executes the full `pytest` suite.
 - **On push to `main`:** Runs the full `test` job first; only after `test` passes does the `deploy` job trigger the Render Deploy Hook (`RENDER_DEPLOY_HOOK_URL` with `&ref=${GITHUB_SHA}`) using a non-cancelling concurrency group (`render-deploy-main`).
 
 ### Render + Neon Production Setup
@@ -173,17 +208,13 @@ curl -s -X PATCH "http://127.0.0.1:8000/appointments/${APPT_ID}/cancel" \
 
 ## AI Reflection
 
-Detailed, phase-by-phase engineering notes (research insights, pitfalls caught during adversarial plan/code review, and pivotal design decisions) are maintained in **[docs/system-design.md#6-ai-reflection--engineering-log](docs/system-design.md#6-ai-reflection--engineering-log)**.
+I built this project using a structured 4-stage multi-agent workflow — **Planner → Adversarial Plan Reviewer → Builder → Code Reviewer** — where each phase plan was critiqued before implementation and major changes went through an independent review pass before merging to `main`. Treating AI as specialized teammates (one designing and shipping, the other actively trying to break assumptions) produced far better engineering than prompting for code in one shot.
 
-**Phase 1 highlights:**
-- Caught a subtle `TIME '24:00:00'` Python/PostgreSQL boundary issue when designing 24/7 shifts and resolved it cleanly with local minutes-since-midnight (`0..1440`).
-- Tightened concurrency safety beyond basic booking conflicts to also cover concurrent cancellations (`SELECT ... FOR UPDATE`), specific `UniqueViolation` (`23505`) constraint mapping, and an advisory-locked minimum-1-doctor coverage guard for holidays and time off.
-- Aligned API and database validation rules early (1-hour notice in availability, non-whitespace cancellation reason `CHECK` via `~ '\S'`, and half-open Nairobi midnight range queries).
+Four concrete moments from this repo show where that workflow actually paid off — and where human judgment still had to steer it:
 
-**Phase 2 highlights:**
-- Delivered all 6 REST endpoints, zero-drift Alembic migration (`alembic check` clean), idempotent 5-doctor 24/7 + Kenyan holiday seeder, and 53 PostgreSQL-backed tests (including 5 multi-threaded concurrency tests passing 10x in a row).
-- Replaced Pydantic's permissive default datetime coercion with strict ISO-8601 timezone-aware parsing (`StrictAwareDatetime`) and adopted FastAPI `Annotated` dependencies for clean Ruff compliance.
+1. **The `24:00:00` midnight trap.** Early on, I pushed to make the clinic genuinely 24/7 with a minimum-1-doctor coverage invariant across weekends and Kenyan public holidays. The first draft modeled `WorkingHours` with PostgreSQL `TIME` columns (`16:00:00` to `24:00:00`). During adversarial plan review, we caught that while PostgreSQL accepts `TIME '24:00:00'`, Python's `datetime.time` caps at `23:59:59.999999` — so evening shifts would either crash on deserialization or silently drop the `23:30–00:00` slot. Pivoting to local minutes since midnight (`0..1440`, multiples of 30) eliminated the boundary bug completely and made `format_minutes_hhmm(1440) -> "24:00"` trivial.
+2. **Real bugs caught by adversarial code review before `main`.** Even with green tests, the Code Reviewer stage caught subtle production hazards: mapping psycopg3's `orig.sqlstate` instead of psycopg2's `pgcode`, rejecting >6 fractional second digits (`10:00:00.0000001+03:00`) before Python's `datetime.fromisoformat()` could silently truncate them, calling `db.refresh()` *before* `db.commit()` so post-commit updates couldn't race into responses, avoiding raw exception tracebacks in request logs (logging only `error_type` so SQL bind parameters containing emails or idempotency keys never leak), and adding a `pg_advisory_xact_lock_shared` lock on bookings/reschedules so they stay 100% parallel with each other while serializing cleanly against exclusive `add_time_off` mutations.
+3. **Why idempotency keys race on the booking index first.** While planning Phase 4's Stripe-style `Idempotency-Key` support, it looked tempting to only handle `UniqueViolation` on `pk_idempotency_keys`. Tracing the actual execution order under `READ COMMITTED` revealed a sharper truth: two identical concurrent retries both miss the initial key lookup and collide on `uq_doctor_slot_booked` (or `uq_patient_slot_booked`) *before* either loser ever touches `idempotency_keys`. Rolling back first so the subsequent `SELECT` runs in a fresh `READ COMMITTED` snapshot — and then re-checking `idempotency_keys` before falling through to `409 Conflict` — turned what would have been a false `409` on concurrent retries into a clean `201` replay with `Idempotency-Replayed: true`.
+4. **Where human judgment led the system.** AI is great at enumerating patterns, but it will happily over-engineer or take shortcuts if you don't hold the line. I insisted on keeping the clinic open 24/7 on holidays (minimum-1-doctor advisory lock) instead of taking the easy path of closing on holidays, drew a strict boundary between Day-1 foundations (partial unique indexes, functional `lower(email)` uniqueness, capped pagination, pooled vs direct Neon URLs) and YAGNI scale features (keyset cursors, GiST exclusion constraints), required real PostgreSQL `threading.Barrier` concurrency tests instead of SQLite mocks, and kept the codebase small and readable enough that I can explain every module line-by-line.
 
-**Phase 3 highlights:**
-- Built a multi-stage, non-root `Dockerfile` (`base` → `dev` → `runtime` as final stage for Render), Docker Compose stack with host port `55432` and a dedicated `test` profile running all 53 tests against `clinic_test`, and a gated GitHub Actions CI/CD workflow (`test` → `deploy` via Render deploy hook).
-- Avoided subtle container and CI pitfalls: keeping `README.md` in Docker build context for `pyproject.toml`, disabling pytest cache writes (`-p no:cacheprovider`) for non-root `appuser`, creating `clinic_test` via Python `psycopg` without extra apt installs in CI, and separating default runtime `CMD` from `scripts/start.sh` for Render Free vs paid Pre-Deploy workflows.
+The full phase-by-phase engineering log is maintained in **[docs/system-design.md#6-ai-reflection--engineering-log](docs/system-design.md#6-ai-reflection--engineering-log)**.

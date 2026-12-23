@@ -10,7 +10,7 @@ def create_db_engine(database_url: str) -> Engine:
     return create_engine(
         normalize_database_url(database_url),
         pool_pre_ping=True,
-        connect_args={"prepare_threshold": None},
+        connect_args={"prepare_threshold": None, "connect_timeout": 10},
     )
 
 

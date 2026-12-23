@@ -2,7 +2,8 @@ from datetime import datetime
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, status
+from fastapi import APIRouter, Depends, Header, status
+from fastapi.responses import JSONResponse
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_db, get_now
@@ -12,11 +13,13 @@ from app.schemas.appointment import (
     CancelAppointmentRequest,
     RescheduleAppointmentRequest,
 )
+from app.schemas.common import validate_idempotency_key
 from app.services.booking import (
     book_appointment,
     cancel_appointment,
     reschedule_appointment,
 )
+from app.services.idempotency import book_appointment_idempotent
 
 router = APIRouter(prefix="/appointments", tags=["appointments"])
 DbSession = Annotated[Session, Depends(get_db)]
@@ -28,15 +31,38 @@ def create_appointment(
     payload: BookAppointmentRequest,
     db: DbSession,
     now: CurrentTime,
-) -> AppointmentResponse:
-    appointment = book_appointment(
+    idempotency_key: Annotated[
+        str | None,
+        Header(
+            alias="Idempotency-Key",
+            description="Optional idempotency key for safe retries (max 255 chars)",
+        ),
+    ] = None,
+) -> AppointmentResponse | JSONResponse:
+    validated_key = validate_idempotency_key(idempotency_key)
+    if validated_key is None:
+        appointment = book_appointment(
+            db,
+            doctor_id=payload.doctor_id,
+            patient_id=payload.patient_id,
+            start_time=payload.start_time,
+            now=now,
+        )
+        return AppointmentResponse.model_validate(appointment)
+
+    status_code, body, replayed = book_appointment_idempotent(
         db,
         doctor_id=payload.doctor_id,
         patient_id=payload.patient_id,
         start_time=payload.start_time,
         now=now,
+        idempotency_key=validated_key,
     )
-    return AppointmentResponse.model_validate(appointment)
+    return JSONResponse(
+        status_code=status_code,
+        content=body,
+        headers={"Idempotency-Replayed": "true"} if replayed else None,
+    )
 
 
 @router.patch("/{appointment_id}/cancel", response_model=AppointmentResponse)

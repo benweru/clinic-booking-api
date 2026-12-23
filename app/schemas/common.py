@@ -4,6 +4,7 @@ from typing import Annotated, Any
 
 from pydantic import AfterValidator, BeforeValidator
 
+from app.core.errors import RuleViolationError
 from app.core.time import SLOT_DURATION, clinic_day_bounds, to_nairobi
 
 _EXCESS_FRACTIONAL_SECONDS_RE = re.compile(r"[.,]\d{7,}")
@@ -50,3 +51,17 @@ def _validate_calendar_date(value: date) -> date:
 StrictAwareDatetime = Annotated[datetime, BeforeValidator(_parse_strict_iso_aware_datetime)]
 NairobiDatetime = Annotated[datetime, AfterValidator(to_nairobi)]
 SafeClinicDate = Annotated[date, AfterValidator(_validate_calendar_date)]
+
+
+def validate_idempotency_key(value: str | None) -> str | None:
+    """Validate optional Idempotency-Key header: trim, reject blank/NUL/>255 chars."""
+    if value is None:
+        return None
+    if "\x00" in value:
+        raise RuleViolationError("Idempotency-Key must not contain NUL characters")
+    trimmed = value.strip()
+    if not trimmed:
+        raise RuleViolationError("Idempotency-Key must not be empty or whitespace")
+    if len(trimmed) > 255:
+        raise RuleViolationError("Idempotency-Key must not exceed 255 characters")
+    return trimmed
