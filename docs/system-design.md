@@ -1,0 +1,349 @@
+# System Design & Engineering Notes — `clinic-booking-api`
+
+> **Status:** Phase 1 (System Design) — application code, migrations, and CI/CD follow in Phases 2–3.  
+> **Project overview:** See [README.md](../README.md).
+
+## Table of Contents
+
+- [1. Overview](#1-overview)
+  - [1.1 Planned Capabilities](#11-planned-capabilities)
+  - [1.2 Request Flow](#12-request-flow)
+- [2. Data Models](#2-data-models)
+- [3. Key Design Decisions and Trade-offs](#3-key-design-decisions-and-trade-offs)
+  - [3.1 Timezone Handling (`Africa/Nairobi`)](#31-timezone-handling-africanairobi)
+  - [3.2 Strict 30-Minute Slot Alignment & 1-Hour Minimum Notice](#32-strict-30-minute-slot-alignment--1-hour-minimum-notice)
+  - [3.3 Race-Condition-Safe Double-Booking Prevention](#33-race-condition-safe-double-booking-prevention)
+  - [3.4 Dynamic Availability vs Pre-Generated Slot Rows](#34-dynamic-availability-vs-pre-generated-slot-rows)
+  - [3.5 Soft Cancellation & Atomic Single-Transaction Rescheduling](#35-soft-cancellation--atomic-single-transaction-rescheduling)
+  - [3.6 24/7 Minimum-1-Doctor Coverage, Holidays & Time Off](#36-247-minimum-1-doctor-coverage-holidays--time-off)
+- [4. Explicit Assumptions & Production Auth Roadmap](#4-explicit-assumptions--production-auth-roadmap)
+- [5. Growth Considerations (Day-1 vs Future Scale)](#5-growth-considerations-day-1-vs-future-scale)
+- [6. AI Reflection & Engineering Log](#6-ai-reflection--engineering-log)
+
+---
+
+## 1. Overview
+
+`clinic-booking-api` is a backend service for scheduling clinic appointments across **5 doctors** (extensible to any number) using fixed **30-minute appointment slots** in `Africa/Nairobi` (UTC+3). The clinic operates **24/7, including all public holidays**, with an invariant that **at least one doctor is always on shift** for every 30-minute slot of every day.
+
+### 1.1 Planned Capabilities
+
+All endpoints below are planned for Phase 2 (no application code exists yet):
+
+1. **Check doctor availability** — return open 30-minute slots for a given doctor and date, subtracting booked appointments, doctor time off, and slots within the 1-hour minimum notice window.
+2. **Book an appointment** — reserve a 30-minute slot for a patient with a doctor, enforcing working hours/overrides, slot alignment, notice period, and concurrency safety.
+3. **Cancel an appointment** — soft-cancel an active booking with a required non-empty cancellation reason, immediately freeing the slot for rebooking.
+4. **Reschedule an appointment** — atomically move an active booking to a new slot (and optionally a different doctor) in a single database transaction.
+5. **List a patient's upcoming booked appointments** — return future `booked` appointments for a patient, sorted by `start_time` ascending with capped `limit`/`offset` pagination.
+
+### 1.2 Request Flow
+
+```text
+Client ──▶ FastAPI (Routing & Pydantic Validation)
+              │
+              ▼
+       Service Layer (Domain Rules: Timezone, Alignment, Notice Window, Coverage Checks, Transactions)
+              │
+              ▼
+        SQLAlchemy (ORM & Session Management)
+              │
+              ▼
+      PostgreSQL / Neon (Constraints, Partial Unique Indexes, Row & Advisory Locks)
+```
+
+---
+
+## 2. Data Models
+
+```mermaid
+erDiagram
+    DOCTOR ||..o{ WORKING_HOURS : "has base shifts"
+    DOCTOR ||..o{ DOCTOR_TIME_OFF : "takes time off"
+    DOCTOR ||..o{ SCHEDULE_OVERRIDE : "has date override"
+    DOCTOR ||..o{ APPOINTMENT : "conducts"
+    PATIENT ||..o{ APPOINTMENT : "books"
+
+    DOCTOR {
+        uuid id PK
+        text name
+        text specialty
+        timestamptz created_at
+    }
+
+    WORKING_HOURS {
+        uuid id PK
+        uuid doctor_id FK
+        smallint weekday
+        smallint start_minute
+        smallint end_minute
+    }
+
+    CLINIC_HOLIDAY {
+        uuid id PK
+        date holiday_date UK
+        text name
+    }
+
+    SCHEDULE_OVERRIDE {
+        uuid id PK
+        uuid doctor_id FK
+        date override_date
+        smallint start_minute
+        smallint end_minute
+    }
+
+    DOCTOR_TIME_OFF {
+        uuid id PK
+        uuid doctor_id FK
+        timestamptz start_time
+        timestamptz end_time
+        text reason
+    }
+
+    PATIENT {
+        uuid id PK
+        text name
+        text email UK
+        text phone
+        timestamptz created_at
+    }
+
+    APPOINTMENT {
+        uuid id PK
+        uuid doctor_id FK
+        uuid patient_id FK
+        timestamptz start_time
+        timestamptz end_time
+        text status
+        text cancellation_reason
+        timestamptz cancelled_at
+        timestamptz created_at
+        timestamptz updated_at
+    }
+```
+
+### `Doctor` (`doctors`)
+
+| Field | Type | Constraints / Notes |
+| --- | --- | --- |
+| `id` | `UUID` | Primary key |
+| `name` | `TEXT` | `NOT NULL` |
+| `specialty` | `TEXT` | `NOT NULL` |
+| `created_at` | `TIMESTAMPTZ` | `NOT NULL`, default `now()` |
+
+### `WorkingHours` (`working_hours`)
+
+| Field | Type | Constraints / Notes |
+| --- | --- | --- |
+| `id` | `UUID` | Primary key |
+| `doctor_id` | `UUID` | `NOT NULL`, FK → `doctors.id` |
+| `weekday` | `SMALLINT` | `NOT NULL`, `CHECK (weekday BETWEEN 0 AND 6)` (`0` = Monday … `6` = Sunday) |
+| `start_minute` | `SMALLINT` | `NOT NULL`, minutes since Nairobi midnight (`0..1410`), multiple of `30` |
+| `end_minute` | `SMALLINT` | `NOT NULL`, minutes since Nairobi midnight (`30..1440`), multiple of `30` |
+
+**Why `start_minute` / `end_minute` (`0..1440`) instead of `TIME`:**  
+For 24/7 coverage, an evening shift ending at midnight must cover `23:30–24:00`. PostgreSQL `TIME '24:00:00'` cannot be deserialized into Python's `datetime.time` (which caps at `23:59:59.999999`). Storing local clinic minutes since midnight (`0..1440`, e.g., `960..1440` for `16:00–24:00`) avoids midnight boundary bugs completely and makes 30-minute grid math exact.
+
+**Table constraints & semantics:**
+- `CHECK (start_minute >= 0 AND end_minute <= 1440 AND start_minute < end_minute)` — blocks invalid/overnight ranges within a single row (overnight coverage is represented as `16:00–24:00` on day D and `00:00–08:00` on day D+1).
+- `CHECK (start_minute % 30 = 0 AND end_minute % 30 = 0)` — guarantees alignment to 30-minute slots and a minimum 30-minute window.
+- Multiple non-overlapping blocks per `(doctor_id, weekday)` are permitted (supports lunch breaks / split shifts); absence of a row for `(doctor_id, weekday)` means the doctor is off that weekday unless covered by a `ScheduleOverride`.
+
+### `ClinicHoliday` (`clinic_holidays`)
+
+| Field | Type | Constraints / Notes |
+| --- | --- | --- |
+| `id` | `UUID` | Primary key |
+| `holiday_date` | `DATE` | `NOT NULL`, `UNIQUE` (local clinic date in `Africa/Nairobi`) |
+| `name` | `TEXT` | `NOT NULL` (e.g., `Madaraka Day`, `Jamhuri Day`) |
+
+Populated with Kenyan public holidays (and extensible via admin entries). Holidays do **not** close the clinic; see [Section 3.6](#36-247-minimum-1-doctor-coverage-holidays--time-off).
+
+### `ScheduleOverride` (`schedule_overrides`)
+
+| Field | Type | Constraints / Notes |
+| --- | --- | --- |
+| `id` | `UUID` | Primary key |
+| `doctor_id` | `UUID` | `NOT NULL`, FK → `doctors.id` |
+| `override_date` | `DATE` | `NOT NULL` (local clinic date in `Africa/Nairobi`) |
+| `start_minute` | `SMALLINT` | Nullable (`0..1410`, multiple of `30`); `NULL` means off all day |
+| `end_minute` | `SMALLINT` | Nullable (`30..1440`, multiple of `30`); must be `NULL` iff `start_minute IS NULL` |
+
+If rows exist for `(doctor_id, override_date)`, they replace that doctor's recurring `WorkingHours` for that date (enabling holiday duty rosters or custom hours).
+
+### `DoctorTimeOff` (`doctor_time_off`)
+
+| Field | Type | Constraints / Notes |
+| --- | --- | --- |
+| `id` | `UUID` | Primary key |
+| `doctor_id` | `UUID` | `NOT NULL`, FK → `doctors.id` |
+| `start_time` | `TIMESTAMPTZ` | `NOT NULL` |
+| `end_time` | `TIMESTAMPTZ` | `NOT NULL`, `CHECK (start_time < end_time)` |
+| `reason` | `TEXT` | `NOT NULL` |
+
+Captures ad-hoc sick leave, vacation, or emergency blocks. Subtracted from availability after resolving `WorkingHours` / `ScheduleOverride`.
+
+### `Patient` (`patients`)
+
+| Field | Type | Constraints / Notes |
+| --- | --- | --- |
+| `id` | `UUID` | Primary key |
+| `name` | `TEXT` | `NOT NULL` |
+| `email` | `TEXT` | `NOT NULL`, `UNIQUE` |
+| `phone` | `TEXT` | `NOT NULL` |
+| `created_at` | `TIMESTAMPTZ` | `NOT NULL`, default `now()` |
+
+### `Appointment` (`appointments`)
+
+| Field | Type | Constraints / Notes |
+| --- | --- | --- |
+| `id` | `UUID` | Primary key |
+| `doctor_id` | `UUID` | `NOT NULL`, FK → `doctors.id` |
+| `patient_id` | `UUID` | `NOT NULL`, FK → `patients.id` |
+| `start_time` | `TIMESTAMPTZ` | `NOT NULL` |
+| `end_time` | `TIMESTAMPTZ` | `NOT NULL` |
+| `status` | `TEXT` | `NOT NULL`, `CHECK (status IN ('booked', 'cancelled'))` |
+| `cancellation_reason` | `TEXT` | Nullable; required when `status = 'cancelled'` |
+| `cancelled_at` | `TIMESTAMPTZ` | Nullable; required when `status = 'cancelled'` |
+| `created_at` | `TIMESTAMPTZ` | `NOT NULL`, default `now()` |
+| `updated_at` | `TIMESTAMPTZ` | `NOT NULL`, default `now()` |
+
+**Table constraints & indexes:**
+- `CHECK (end_time = start_time + interval '30 minutes')` — enforces fixed 30-minute duration at the database layer.
+- `CHECK` status invariant:
+  - When `status = 'cancelled'`: `cancelled_at IS NOT NULL AND cancellation_reason IS NOT NULL AND cancellation_reason ~ '\S'` (database defense-in-depth against empty and whitespace-only strings, backing up API-layer Python `.strip()` validation which also strips Unicode whitespace).
+  - When `status = 'booked'`: `cancelled_at IS NULL AND cancellation_reason IS NULL`.
+- Partial unique indexes on `(doctor_id, start_time)` and `(patient_id, start_time)` where `status = 'booked'` (detailed in Sections 3.3 and 4).
+
+---
+
+## 3. Key Design Decisions and Trade-offs
+
+### 3.1 Timezone Handling (`Africa/Nairobi`)
+
+- **Decision:** Reject naive datetimes at the API boundary with `422 Unprocessable Entity`. Convert all timezone-aware input timestamps to `Africa/Nairobi` (UTC+3, no DST) to derive the local weekday and minute-of-day against `WorkingHours` / `ScheduleOverride`. Persist appointment instants as PostgreSQL `TIMESTAMPTZ` (stored in UTC internally) and serialize API responses in `Africa/Nairobi` (`+03:00`).
+- **Why:** Rejecting naive datetimes eliminates silent misinterpretation between client local time and server UTC. Converting to `Africa/Nairobi` before checking weekday schedules prevents UTC weekday drift (e.g., `01:00+03:00` on Tuesday is `22:00Z` on Monday in UTC). Storing `TIMESTAMPTZ` preserves unambiguous absolute instants in PostgreSQL.
+- **Trade-off:** Clients must always send ISO-8601 timestamps with an explicit offset or `Z`, and the design assumes a single clinic timezone (`Africa/Nairobi`). Expanding to multi-timezone clinic branches later would require adding a `timezone` column per clinic/location.
+
+### 3.2 Strict 30-Minute Slot Alignment & 1-Hour Minimum Notice
+
+- **Decision:** Every appointment `start_time` (converted to `Africa/Nairobi`) must satisfy:
+  - zero seconds and microseconds,
+  - `(slot_minute - shift.start_minute) % 30 == 0`,
+  - `slot_minute >= shift.start_minute` and `slot_minute + 30 <= shift.end_minute` for an effective shift on that date (not overlapping any `DoctorTimeOff`),
+  - `start_time >= now_nairobi + 1 hour` (not in the past and respecting at least **1-hour notice**).
+
+  For a doctor working `09:00–17:00`, `09:00` and `16:30` are valid slots; `09:10` (misaligned) and `17:00` (would end at `17:30`, past `end_minute`) are rejected with `422` and are never silently rounded. The same 1-hour notice cutoff (`start_time >= now_nairobi + 1 hour`) applies consistently across booking, rescheduling, and availability responses.
+- **Why:** Rejecting misaligned timestamps instead of rounding prevents accidentally booking a patient into a time they did not request. Applying the 1-hour notice window to availability responses as well as writes avoids showing "available" slots that immediately fail with `422` when booked. Strict grid alignment also makes equality-based unique indexing sound.
+- **Trade-off:** The API is less forgiving of sloppy client inputs and cannot support ad-hoc 15-minute or variable-length visits without revisiting both validation rules and database conflict constraints.
+
+### 3.3 Race-Condition-Safe Double-Booking Prevention
+
+- **Decision:** Enforce single-booking-per-slot at the database layer using a PostgreSQL partial unique index:
+
+  ```sql
+  CREATE UNIQUE INDEX uq_doctor_slot_booked
+    ON appointments (doctor_id, start_time)
+    WHERE status = 'booked';
+  ```
+
+  Application-level validation still runs first to return clear `404`/`422` errors (missing doctor, outside working hours, misaligned slot, `< 1 hour` notice), while the partial unique indexes act as the concurrency backstop: on a PostgreSQL `UniqueViolation` (`SQLSTATE 23505`) specifically targeting `uq_doctor_slot_booked` or `uq_patient_slot_booked`, the transaction rolls back and the API returns `409 Conflict` (rather than blindly catching every `IntegrityError`, which would misclassify foreign-key or `CHECK` violations).
+
+- **Why:** An application-level `SELECT` followed by `INSERT` is vulnerable to a classic TOCTOU (time-of-check to time-of-use) race under PostgreSQL's default `READ COMMITTED` isolation level:
+
+  ```text
+  t1  Request A: SELECT ... WHERE doctor_id = D AND start_time = T AND status = 'booked'  --> 0 rows
+  t2  Request B: SELECT ... WHERE doctor_id = D AND start_time = T AND status = 'booked'  --> 0 rows
+  t3  Request A: INSERT INTO appointments (doctor_id=D, start_time=T, status='booked')    --> succeeds
+  t4  Request B: INSERT INTO appointments (doctor_id=D, start_time=T, status='booked')    --> succeeds (DOUBLE BOOKED!)
+  ```
+
+  With `uq_doctor_slot_booked` in place, PostgreSQL enforces uniqueness atomically at the index level without requiring application-level locks: if two transactions insert the same slot concurrently, the second waits for the first to resolve and fails with `UniqueViolation` once Request A commits, which the API translates to `409 Conflict`. Because the index is filtered with `WHERE status = 'booked'`, cancelled rows are excluded from uniqueness, so a cancelled slot immediately becomes bookable again without deleting historical records.
+
+- **Trade-off:** Equality on `(doctor_id, start_time)` only guarantees non-overlapping appointments because all slots are fixed 30-minute intervals aligned to the same grid. If the clinic later introduces variable-length appointments (e.g., 15-, 45-, or 60-minute visits), this index must be replaced with a PostgreSQL `EXCLUDE USING gist` constraint over `tstzrange(start_time, end_time)` with `btree_gist`.
+
+### 3.4 Dynamic Availability vs Pre-Generated Slot Rows
+
+- **Decision:** Compute open slots dynamically per request from the doctor's effective shifts for the requested date (`ScheduleOverride` if present, otherwise `WorkingHours` for that weekday), querying existing `booked` appointments over the half-open clinic-day range `[day_start_nairobi, next_day_start_nairobi)` using bound Nairobi-midnight timestamps (`start_time >= :day_start_nairobi AND start_time < :next_day_start_nairobi`), then subtracting booked slots, overlapping `DoctorTimeOff` intervals, and any slots earlier than `now_nairobi + 1 hour`.
+- **Why:** With 5 doctors and 30-minute slots (up to 48 slots/day), dynamic computation is trivial in-memory arithmetic over a single sargable range query on `uq_doctor_slot_booked` (comparing `start_time` directly against Nairobi midnight bounds avoids UTC-day drift and preserves index usability). It avoids background cron jobs to materialize future slot rows, eliminates table bloat, and reflects schedule/holiday/time-off changes immediately.
+- **Trade-off:** Every availability read performs lightweight computation instead of a raw `SELECT` on a slots table. In addition, availability is always a point-in-time snapshot: two patients can see the same open slot concurrently, and the second booking attempt will still receive `409 Conflict` when it hits `uq_doctor_slot_booked`.
+
+### 3.5 Soft Cancellation & Atomic Single-Transaction Rescheduling
+
+- **Decision:**
+  - **Soft cancellation:** Cancelling an appointment runs inside a single transaction using `SELECT ... FOR UPDATE` on the appointment row (or an atomic `UPDATE ... WHERE id = :id AND status = 'booked'`) before updating `status = 'cancelled'`, `cancellation_reason`, and `cancelled_at = now()`. `cancellation_reason` is required and must contain non-whitespace characters after trimming (otherwise `422`). Locking or guarding the status transition ensures that two concurrent cancel requests serialize cleanly: the first commits and the second sees `status = 'cancelled'` and returns `409 Conflict` without overwriting the original reason.
+  - **Atomic rescheduling:** Rescheduling runs inside a single database transaction:
+    1. Acquire a row-level lock on the target appointment with `SELECT ... FOR UPDATE`.
+    2. Reject missing appointments with `404` and already-cancelled appointments with `409`.
+    3. Validate the target slot (target doctor exists, effective shift, 30-minute alignment, no `DoctorTimeOff` overlap, `>= 1 hour` notice).
+    4. If the target `(doctor_id, start_time)` equals the appointment's current `(doctor_id, start_time)` and passes validation, treat it as a safe no-op and return `200` with the unchanged appointment.
+    5. Otherwise, update `doctor_id`, `start_time`, `end_time`, and `updated_at` in place and commit.
+- **Why:** Keeping cancelled rows preserves audit history and cancellation reasons while the partial unique index frees the slot immediately. Using `SELECT ... FOR UPDATE` inside one transaction for both cancel and reschedule guarantees that concurrent mutations on the same booking serialize cleanly, and that any validation failure or concurrent `UniqueViolation` on `uq_doctor_slot_booked` / `uq_patient_slot_booked` (including two reschedules racing for the same destination slot) rolls back cleanly, leaving the original booking intact.
+- **Trade-off:** In-place rescheduling overwrites `start_time` / `doctor_id` rather than preserving a linked chain of historical reschedule rows. If full reschedule audit trails are needed later, an append-only `appointment_events` table can record transitions without changing the transactional locking model.
+
+### 3.6 24/7 Minimum-1-Doctor Coverage, Holidays & Time Off
+
+- **Decision:**
+  - The clinic stays open **24/7, including all public holidays** (`ClinicHoliday` tracks Kenyan public holidays for visibility and holiday-duty scheduling, but holidays never reduce clinic coverage to zero).
+  - **Coverage invariant:** Every 30-minute slot of every day (`00:00–24:00` in `Africa/Nairobi`, across all 7 weekdays and all holidays) must have **at least 1 doctor on shift** after combining `WorkingHours`, `ScheduleOverride`, and `DoctorTimeOff`.
+  - **Seed schedule (5 doctors):** The 5 seeded doctors cover 24/7 via overlapping rotating 8-hour shifts (`00:00–08:00`, `08:00–16:00`, `16:00–24:00`) across all 7 days of the week so every single hour of the day has at least 1–2 doctors on shift, including weekends and holidays.
+  - **Mutation guard:** Any schedule-reduction operation (adding `DoctorTimeOff`, reducing/deleting `WorkingHours`, or adding a day-off `ScheduleOverride`) acquires a clinic-wide transaction-scoped PostgreSQL advisory lock (`pg_advisory_xact_lock`) and verifies that every affected 30-minute slot still has `>= 1` on-shift doctor. If any slot would drop to `0` doctors, the transaction rolls back and returns `409 Conflict`.
+- **Why:** A clinic that promises continuous 24/7 care cannot allow concurrent leave requests (e.g., the last two doctors on a holiday night shift requesting time off simultaneously) to leave the clinic unstaffed. Serializing schedule-reduction checks with a transaction-scoped advisory lock prevents a TOCTOU race between two doctors' time-off requests.
+- **Trade-off:** Serializing schedule mutations with a clinic-level advisory lock slightly reduces write concurrency on schedule-admin endpoints, which is negligible because schedule edits are rare compared to appointment reads/bookings.
+
+---
+
+## 4. Explicit Assumptions & Production Auth Roadmap
+
+| Topic | v1 Assumption / Policy | Production Path & Rationale |
+| --- | --- | --- |
+| **Authentication & authorization** | None in v1. Callers supply an existing `patient_id` when booking, and any caller can cancel or reschedule an appointment by ID. | Keeps v1 focused on scheduling correctness and concurrency. In production: (1) **Patients** browse availability publicly and verify via SMS/email OTP + a signed manage token/magic link (low-friction UX, scoped to their own booking); (2) **Doctors** authenticate via JWT/OAuth2 scoped to `doctor_id == current_user.doctor_id`; (3) **Clinic staff/admins** use RBAC (`staff`/`admin`) with audit logs for PII/PHI compliance. |
+| **Switching doctors on reschedule** | Allowed. Target `doctor_id` is optional on reschedule; if omitted, the current doctor is kept. If changed, the new slot is validated against the new doctor's effective shift and conflicts. | Supports practical clinic workflows (e.g., moving a patient to an available colleague on shift) at minimal extra complexity. |
+| **Patient overlapping two doctors** | Disallowed. Enforced by a second partial unique index: `CREATE UNIQUE INDEX uq_patient_slot_booked ON appointments (patient_id, start_time) WHERE status = 'booked';` | A patient cannot physically attend two appointments at the same time; enforcing this in PostgreSQL gives the same race-condition safety as doctor double-booking prevention. |
+| **Holidays & days off** | All public holidays are supported via `ClinicHoliday`, with `ScheduleOverride` and `DoctorTimeOff` subject to the **minimum-1-doctor 24/7 coverage invariant**. | Ensures the clinic is never left with 0 doctors on shift at any hour or on any holiday. |
+| **Working-hour changes & existing bookings** | Updating a doctor's `WorkingHours` applies only to future availability and new/rescheduled bookings; existing appointments are not retroactively cancelled. | Prevents silent disruption to already-confirmed patients; clinic staff can explicitly reschedule or cancel affected bookings. |
+
+---
+
+## 5. Growth Considerations (Day-1 vs Future Scale)
+
+### Implemented from Day 1 (Phase 2)
+- **Partial unique indexes that double as query indexes:**
+  - `uq_doctor_slot_booked` on `(doctor_id, start_time) WHERE status = 'booked'` enforces doctor conflict safety and serves availability range queries.
+  - `uq_patient_slot_booked` on `(patient_id, start_time) WHERE status = 'booked'` enforces patient non-overlap and directly serves `GET /patients/{id}/appointments` ordered by `ORDER BY start_time ASC` without a redundant index.
+- **Data-driven doctor onboarding:** Doctors and shifts are purely rows in `doctors` and `working_hours` — no hard-coded limit of 5 and no schema migration required to add clinicians.
+- **Capped `limit`/`offset` pagination:** Built into `GET /patients/{id}/appointments` from day 1 (`limit` default `20`, max `100`; `offset` default `0`) to prevent unbounded responses.
+- **Neon pooled vs direct connection URLs:** `DATABASE_URL` (pooled via PgBouncer) for FastAPI workers and `DIRECT_DATABASE_URL` (unpooled) for Alembic migrations.
+
+### Deferred Until Scale Demands It (YAGNI for v1)
+- **Keyset/cursor pagination & full-history index:** When adding an endpoint for full historical appointments (including `cancelled` rows that can share a `start_time`), add a composite index on `(patient_id, start_time, id)` and switch to cursor pagination on `(start_time, id)`.
+- **Variable-length appointments:** Replace equality-based partial unique indexes with PostgreSQL `EXCLUDE USING gist` over `tstzrange(start_time, end_time)` if 15/45/60-minute visits are introduced.
+
+---
+
+## 6. AI Reflection & Engineering Log
+
+This section is a living engineering log updated at the end of each phase to capture research findings, early mistakes caught before writing code, and pivotal design decisions for end-of-project reflection.
+
+### Phase 1: System Design
+
+#### Research and Insights
+- **PostgreSQL partial unique indexes (`WHERE status = 'booked'`):** Provide index-backed uniqueness scoped strictly to active bookings with no application-level locking required, while allowing unlimited historical `cancelled` rows for the same `(doctor_id, start_time)` or `(patient_id, start_time)`.
+- **`TIMESTAMPTZ` vs local clinic minutes (`0..1440`) in `Africa/Nairobi`:** PostgreSQL stores `TIMESTAMPTZ` as UTC instants internally; converting to `Africa/Nairobi` (UTC+3) before deriving weekday/minute-of-day and querying availability with half-open Nairobi midnight bounds `[day_start_nairobi, next_day_start_nairobi)` prevents UTC midnight drift. Storing shift bounds as minutes since midnight (`0..1440`) avoids Python's `datetime.time` inability to represent `24:00:00` for 24/7 shifts.
+- **TOCTOU races under `READ COMMITTED`:** Application-level `SELECT` checks before `INSERT` cannot prevent double-booking under concurrent traffic; similarly, concurrent doctor time-off requests require a transaction-scoped advisory lock (`pg_advisory_xact_lock`) to protect the clinic-wide minimum-1-doctor coverage invariant.
+
+#### Mistakes and Pitfalls Caught Early
+- **Missing 1-hour notice rule in availability calculation:** An initial draft applied the 1-hour minimum notice window only to booking/rescheduling writes, which would have caused the availability endpoint to advertise slots that immediately fail with `422`. Adversarial plan review caught this so availability and write validation share the exact same `now_nairobi + 1 hour` cutoff.
+- **Python `datetime.time` `24:00` midnight boundary:** When extending the design to 24/7 minimum-1-doctor coverage, we caught that `TIME '24:00:00'` in PostgreSQL cannot deserialize to Python `datetime.time` (`23:59:59.999999` max), which would either break deserialization or drop the `23:30–00:00` slot. Switching `WorkingHours` and `ScheduleOverride` to `start_minute`/`end_minute` (`0..1440`) solves this cleanly.
+- **Full unique index vs partial unique index:** Using a plain `UNIQUE (doctor_id, start_time)` would have permanently blocked rebooking a slot after a soft cancellation. Switching to a partial unique index with `WHERE status = 'booked'` solves both concurrency and rebooking cleanly.
+- **Concurrent cancellations & blanket `IntegrityError` handling:** Code review caught two subtle failure modes: (1) cancelling without `SELECT ... FOR UPDATE` (or a `WHERE status = 'booked'` guard) lets two simultaneous cancel requests both succeed and overwrite the first reason instead of returning `409`, and (2) catching every `IntegrityError` as `409` would misclassify foreign-key or `CHECK` violations — only `UniqueViolation` (`23505`) on `uq_doctor_slot_booked` or `uq_patient_slot_booked` should map to `409`.
+- **PostgreSQL `btrim()` whitespace edge case:** Default `btrim(text)` only strips ASCII spaces, so tab- or newline-only cancellation reasons would pass the DB `CHECK` constraint while failing Python `.strip()`. Switching the DB check to `cancellation_reason ~ '\S'` provides a stronger database backstop alongside API-layer `.strip()` validation.
+
+#### Pivotal Decisions and Why
+- **Database-enforced concurrency safety over app-only checks:** Relying on PostgreSQL partial unique indexes (`uq_doctor_slot_booked` and `uq_patient_slot_booked`) guarantees correctness across multiple FastAPI workers without distributed locks.
+- **24/7 minimum-1-doctor coverage invariant across holidays and shifts:** Modeled with `ClinicHoliday`, `ScheduleOverride`, and `DoctorTimeOff`, guarded by a transaction-scoped advisory lock so no schedule edit can leave the clinic unstaffed.
+- **Dynamic availability over pre-generated slot rows:** Eliminates background slot-generation jobs, avoids table bloat, and keeps `WorkingHours`, holiday, and time-off changes immediately consistent.
+- **In-place transactional rescheduling with `SELECT ... FOR UPDATE`:** Serializes concurrent edits to the same booking and ensures any validation error or destination-slot conflict rolls back atomically without losing the original appointment.
+- **Day-1 vs YAGNI growth split:** Building zero-cost high-leverage foundations in Phase 2 (partial unique indexes, capped pagination, data-driven doctors, Neon pooled/direct URLs) while deferring premature complexity (keyset cursors, GiST exclusion constraints) until scale or requirements demand it.
+
+<!-- Phases 2 and 3 will append matching subsections here -->
