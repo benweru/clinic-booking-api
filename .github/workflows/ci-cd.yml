@@ -34,6 +34,8 @@ jobs:
           --health-timeout 5s
           --health-retries 10
     env:
+      # Never fall back to the runner's own, older Python.
+      UV_PYTHON_PREFERENCE: only-managed
       DATABASE_URL: postgresql+psycopg://postgres:postgres@localhost:5432/clinic
       DIRECT_DATABASE_URL: postgresql+psycopg://postgres:postgres@localhost:5432/clinic
       TEST_DATABASE_URL: postgresql+psycopg://postgres:postgres@localhost:5432/clinic_test
@@ -49,7 +51,8 @@ jobs:
           version: "0.13.15"
           # SHA-256 of uv-x86_64-unknown-linux-gnu.tar.gz from the uv 0.13.15 release.
           checksum: 0bfe1e1319fcf977189b2cae1e39de6525f9412714a580b5c6d209d03e7dceab
-          python-version: "3.12"
+          # Same patch release as the Dockerfile's base image.
+          python-version: "3.12.16"
 
       - name: Install locked dependencies
         run: uv sync --locked --extra dev
