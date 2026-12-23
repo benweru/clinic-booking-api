@@ -1,4 +1,5 @@
 .venv/
+.mutmut-venv/
 __pycache__/
 *.pyc
 .pytest_cache/
@@ -7,3 +8,8 @@ __pycache__/
 .coverage
 .env
 *.egg-info/
+mutants/
+html/
+mutation-report/
+image-logs/
+.pr5-tmp/

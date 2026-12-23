@@ -5,13 +5,27 @@ A concurrency-safe REST API for a 24/7 clinic appointment booking system built w
 > **Project Status:** Phase 5 complete (API, Migrations, Seed Data, Production Hardening, Observability, Keyset History Pagination, Tests, Docker, CI/CD & Live Deployment).  
 > **Live API:** [https://clinic-booking-api-pau2.onrender.com](https://clinic-booking-api-pau2.onrender.com) ([OpenAPI Docs](https://clinic-booking-api-pau2.onrender.com/docs) · [Health](https://clinic-booking-api-pau2.onrender.com/health) · [Readiness](https://clinic-booking-api-pau2.onrender.com/health/ready))
 
+[![CI](https://github.com/benweru/clinic-booking-api/actions/workflows/ci-cd.yml/badge.svg)](https://github.com/benweru/clinic-booking-api/actions/workflows/ci-cd.yml)
+
+## Pipeline guarantees
+
+Details and local commands: [docs/ci-cd.md](docs/ci-cd.md).
+
+| Guarantee | Evidence |
+| --- | --- |
+| One booked appointment per doctor slot | Partial unique index `uq_doctor_slot_booked`; container race in `ci/verify-image.sh`; `tests/test_concurrency.py` |
+| Safe retries | `Idempotency-Key` replay; `tests/test_idempotency.py` |
+| Image matches the commit | `GET /version`; digest checks in `image.yml` |
+| Fixable high/critical CVEs blocked | Grype in `ci/scan-image.sh` |
+| Merge gate | `ci-ok` is a required status check on `main` |
+
 ---
 
 ## Tech Stack
 
 - **API & Validation:** Python 3.12, FastAPI, Pydantic
 - **Database & Migrations:** PostgreSQL 16 (Neon in production), SQLAlchemy, Alembic
-- **Testing & Quality:** pytest (189 PostgreSQL-backed tests, including multi-threaded concurrency, idempotency, and `EXPLAIN` index tests), branch coverage, strict mypy, Ruff, Squawk
+- **Testing & Quality:** pytest (191 PostgreSQL-backed tests, including multi-threaded concurrency, idempotency, and `EXPLAIN` index tests), branch coverage, strict mypy, Ruff, Squawk
 - **Observability:** Pure ASGI `X-Request-ID` propagation, single-line structured JSON request logging, `/health` liveness + `/health/ready` DB readiness probe
 - **Infrastructure & CI/CD:** Docker, Docker Compose, GitHub Actions, Render
 
@@ -213,6 +227,7 @@ python3 scripts/demo_concurrency.py --base-url https://clinic-booking-api-pau2.o
   - `image` (`.github/workflows/image.yml`) builds the runtime image once, starts it against PostgreSQL, checks `/version`, runs the booking race and Schemathesis, and scans it with Grype. On `main` it then publishes that same image to GHCR by digest.
   - `ci-ok` passes only if every job above succeeded. A skipped or cancelled job counts as a failure.
 - **On push to `main`:** Only after `ci-ok` passes does the `deploy` job run, in the `production` environment and the non-cancelling `render-deploy-main` group. It verifies the image's build attestation, asks Render to deploy that exact digest, waits for `/version` to report the commit, runs read-only smoke tests, and only then moves the `production` image tag. If the new version goes live but fails its smoke tests, it redeploys the previous `production` image, but only when both images have the same Alembic head. The job stays red either way.
+- **Nightly and weekly:** `nightly.yml` repeats the race tests, runs a longer Schemathesis pass, and rescans the `production` image. `mutation.yml` mutation-tests booking, idempotency and schedule coverage and is non-blocking. Both run from `main` after merge. See [docs/ci-cd.md](docs/ci-cd.md).
 
 After changing dependencies in `pyproject.toml`, run `uv lock` and commit `uv.lock`. After adding or changing a `uses:` line, run `gh actions-lock` ([extension](https://github.com/github/gh-actions-lock)) and commit `actions.lock`. CI fails if either file is out of date.
 

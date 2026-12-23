@@ -1,0 +1,84 @@
+# Weekly mutation testing of booking, idempotency and schedule coverage.
+# Survivors do not fail the job: the score is evidence, not a merge gate.
+# GitHub runs this only from the default branch, after it is merged.
+name: Mutation
+
+on:
+  schedule:
+    # Monday 03:41 UTC, not on the hour.
+    - cron: "41 3 * * 1"
+  workflow_dispatch:
+
+concurrency:
+  group: mutation
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  mutation:
+    name: Mutate booking, idempotency and schedule
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    services:
+      postgres:
+        image: postgres:16-alpine@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: clinic
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U postgres -d clinic"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      UV_PYTHON_PREFERENCE: only-managed
+      DATABASE_URL: postgresql+psycopg://postgres:postgres@localhost:5432/clinic
+      DIRECT_DATABASE_URL: postgresql+psycopg://postgres:postgres@localhost:5432/clinic
+      TEST_DATABASE_URL: postgresql+psycopg://postgres:postgres@localhost:5432/clinic_test
+      CLINIC_TIMEZONE: Africa/Nairobi
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up uv and Python 3.12
+        uses: astral-sh/setup-uv@v10.4.2
+        with:
+          version: "0.13.15"
+          checksum: 0bfe1e1319fcf977189b2cae1e39de6525f9412714a580b5c6d209d03e7dceab
+          python-version: "3.12.16"
+
+      - name: Install locked dependencies
+        run: uv sync --locked --extra dev
+
+      - name: Create test database
+        run: |
+          uv run --no-sync python -c "import os, psycopg; conn = psycopg.connect(os.environ['DATABASE_URL'].replace('postgresql+psycopg://', 'postgresql://', 1), autocommit=True); conn.execute('CREATE DATABASE clinic_test'); conn.close()"
+
+      - name: Run mutation tests
+        run: uv run --no-sync bash ci/mutation.sh "$RUNNER_TEMP/mutation-report"
+
+      - name: Publish the mutation score
+        if: ${{ !cancelled() }}
+        run: |
+          if [ -f "$RUNNER_TEMP/mutation-report/summary.md" ]; then
+            cat "$RUNNER_TEMP/mutation-report/summary.md" >>"$GITHUB_STEP_SUMMARY"
+          else
+            echo "Mutation testing did not produce a score." >>"$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload the mutation report
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: mutation-report
+          path: ${{ runner.temp }}/mutation-report
+          if-no-files-found: warn
+          overwrite: true
+          retention-days: 30

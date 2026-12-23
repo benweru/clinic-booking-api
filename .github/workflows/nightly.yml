@@ -1,0 +1,174 @@
+# Scheduled checks that are too slow or too time-dependent for every pull request.
+# GitHub runs this workflow only from the default branch, after it is merged.
+name: Nightly
+
+on:
+  schedule:
+    # 02:17 UTC, not on the hour.
+    - cron: "17 2 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: nightly
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  flakiness:
+    name: Repeat concurrency tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    services:
+      postgres:
+        image: postgres:16-alpine@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: clinic
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U postgres -d clinic"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      UV_PYTHON_PREFERENCE: only-managed
+      DATABASE_URL: postgresql+psycopg://postgres:postgres@localhost:5432/clinic
+      DIRECT_DATABASE_URL: postgresql+psycopg://postgres:postgres@localhost:5432/clinic
+      TEST_DATABASE_URL: postgresql+psycopg://postgres:postgres@localhost:5432/clinic_test
+      CLINIC_TIMEZONE: Africa/Nairobi
+      REPEAT_COUNT: "20"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up uv and Python 3.12
+        uses: astral-sh/setup-uv@v10.4.2
+        with:
+          version: "0.13.15"
+          checksum: 0bfe1e1319fcf977189b2cae1e39de6525f9412714a580b5c6d209d03e7dceab
+          python-version: "3.12.16"
+
+      - name: Install locked dependencies
+        run: uv sync --locked --extra dev
+
+      - name: Create test database
+        run: |
+          uv run --no-sync python -c "import os, psycopg; conn = psycopg.connect(os.environ['DATABASE_URL'].replace('postgresql+psycopg://', 'postgresql://', 1), autocommit=True); conn.execute('CREATE DATABASE clinic_test'); conn.close()"
+
+      - name: Repeat concurrency and idempotency tests
+        run: uv run --no-sync bash ci/repeat-concurrency.sh
+
+  image:
+    name: Longer container checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    services:
+      postgres:
+        image: postgres:16-alpine@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: clinic
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U postgres -d clinic"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+      registry:
+        image: registry:3@sha256:5632e29d4a6e320ed59c1a137df0eb5180f5902d27f737f7ff0e337b5c4efa04
+        ports:
+          - 5000:5000
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@v4.4.1
+        with:
+          version: v0.39.1
+          driver-opts: image=moby/buildkit:v0.35.2@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
+
+      - name: Build the linux/amd64 runtime image
+        id: build
+        run: |
+          digest=$(ci/build-image.sh "$RUNNER_TEMP/image" "$GITHUB_SHA")
+          echo "digest=$digest" >>"$GITHUB_OUTPUT"
+
+      - name: Load the image into the throwaway registry
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: ci/push-image.sh "$RUNNER_TEMP/image" "localhost:5000/clinic-booking-api:$GITHUB_SHA" "$DIGEST"
+
+      - name: Choose a fresh Schemathesis seed
+        id: seed
+        run: |
+          seed=$(python3 -c "import secrets; print(secrets.randbelow(2**31 - 1) or 1)")
+          echo "seed=$seed" >>"$GITHUB_OUTPUT"
+          echo "Schemathesis seed: $seed"
+          echo "Schemathesis seed: \`$seed\`" >>"$GITHUB_STEP_SUMMARY"
+
+      - name: Race and fuzz the running image
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+          SCHEMATHESIS_SEED: ${{ steps.seed.outputs.seed }}
+          DATABASE_URL: postgresql+psycopg://postgres:postgres@postgres:5432/clinic
+          DOCKER_NETWORK: ${{ job.services.postgres.network }}
+          BOOKING_RACE_REPEATS: "5"
+          SCHEMATHESIS_MAX_EXAMPLES: "300"
+        run: |
+          IMAGE="localhost:5000/clinic-booking-api@$DIGEST" EXPECTED_SHA="$GITHUB_SHA" \
+            LOG_DIR="$RUNNER_TEMP/image-logs" ci/verify-image.sh
+
+      - name: Upload container logs
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: nightly-image-logs
+          path: ${{ runner.temp }}/image-logs
+          if-no-files-found: warn
+          overwrite: true
+          retention-days: 14
+
+  rescan:
+    name: Rescan production image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Rescan the production tag
+        env:
+          GHCR_TOKEN: ${{ github.token }}
+          REPOSITORY: ghcr.io/benweru/clinic-booking-api
+        run: |
+          export DOCKER_CONFIG="$RUNNER_TEMP/docker-config"
+          mkdir -m 700 "$DOCKER_CONFIG"
+          trap 'rm -rf "$DOCKER_CONFIG"' EXIT
+          docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin <<<"$GHCR_TOKEN"
+          ci/rescan-production.sh "$RUNNER_TEMP/production-image" "$RUNNER_TEMP/scan"
+
+      - name: Upload the scan report
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: nightly-vulnerability-report
+          path: ${{ runner.temp }}/scan/grype.json
+          if-no-files-found: ignore
+          overwrite: true
+          retention-days: 30

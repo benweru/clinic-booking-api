@@ -11,3 +11,8 @@
 build
 dist
 docs
+.pr5-tmp
+mutants
+html
+mutation-report
+image-logs
