@@ -47,6 +47,7 @@ I intentionally modeled appointments as fixed 30-minute slots backed by B-tree p
 | --- | --- | --- |
 | `GET` | `/health` | Fast DB-free liveness check (`200 {"status": "ok"}`) |
 | `GET` | `/health/ready` | Database readiness probe (`SELECT 1` → `200` ready / `503` unavailable) |
+| `GET` | `/version` | Commit SHA baked into the image at build time (`unknown` for local builds) |
 | `GET` | `/docs` | Interactive OpenAPI / Swagger documentation |
 | `GET` | `/doctors` | List all doctors with their recurring weekly shifts (2 queries, no N+1) |
 | `GET` | `/doctors/{id}/availability?date=YYYY-MM-DD` | Available 30-minute slots for a doctor on a given date |
