@@ -39,6 +39,7 @@ COPY README.md alembic.ini ./
 COPY alembic/ ./alembic/
 COPY app/ ./app/
 COPY scripts/ ./scripts/
+COPY ci/ ./ci/
 COPY tests/ ./tests/
 
 USER appuser

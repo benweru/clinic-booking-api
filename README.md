@@ -209,6 +209,7 @@ python3 scripts/demo_concurrency.py --base-url https://clinic-booking-api-pau2.o
 - **On every Pull Request to `main` and push to `main`:**
   - `test` spins up a PostgreSQL 16 service container, installs the versions pinned in `uv.lock` (`uv sync --locked --extra dev`), creates `clinic_test`, runs `ruff check .` and `ruff format --check .`, applies `alembic upgrade head` + `alembic check`, runs `python -m app.db.seed`, and executes the full `pytest` suite.
   - `workflow-lint` runs `actionlint` and `zizmor`, and verifies `.github/workflows/actions.lock`, which pins every action to a commit.
+  - `image` (`.github/workflows/image.yml`) builds the runtime image once, starts it against PostgreSQL, checks `/version`, runs the booking race and Schemathesis, and scans it with Grype. On `main` it then publishes that same image to GHCR by digest.
   - `ci-ok` passes only if every job above succeeded. A skipped or cancelled job counts as a failure.
 - **On push to `main`:** Only after `ci-ok` passes does the `deploy` job trigger the Render Deploy Hook (`RENDER_DEPLOY_HOOK_URL` with `&ref=${GITHUB_SHA}`) using a non-cancelling concurrency group (`render-deploy-main`).
 
