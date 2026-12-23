@@ -50,3 +50,10 @@ class PaginatedAppointmentsResponse(BaseModel):
     total: int
     limit: int
     offset: int
+
+
+class CursorPaginatedAppointmentsResponse(BaseModel):
+    items: list[AppointmentResponse]
+    limit: int
+    has_more: bool
+    next_cursor: str | None

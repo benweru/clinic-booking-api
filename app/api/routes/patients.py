@@ -1,14 +1,18 @@
 from datetime import datetime
-from typing import Annotated
+from typing import Annotated, Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query, status
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_db, get_now
-from app.schemas.appointment import AppointmentResponse, PaginatedAppointmentsResponse
+from app.schemas.appointment import (
+    AppointmentResponse,
+    CursorPaginatedAppointmentsResponse,
+    PaginatedAppointmentsResponse,
+)
 from app.schemas.patient import CreatePatientRequest, PatientResponse
-from app.services.booking import list_patient_appointments
+from app.services.booking import list_patient_appointments, list_patient_history
 from app.services.directory import create_patient
 
 router = APIRouter(prefix="/patients", tags=["patients"])
@@ -48,4 +52,30 @@ def get_patient_appointments(
         total=total,
         limit=limit,
         offset=offset,
+    )
+
+
+@router.get(
+    "/{patient_id}/appointments/history",
+    response_model=CursorPaginatedAppointmentsResponse,
+)
+def get_patient_appointment_history(
+    patient_id: UUID,
+    db: Annotated[Session, Depends(get_db)],
+    limit: Annotated[int, Query(ge=1, le=100)] = 20,
+    cursor: Annotated[str | None, Query()] = None,
+    status_filter: Annotated[Literal["booked", "cancelled"] | None, Query(alias="status")] = None,
+) -> CursorPaginatedAppointmentsResponse:
+    items, has_more, next_cursor = list_patient_history(
+        db,
+        patient_id=patient_id,
+        limit=limit,
+        cursor=cursor,
+        status_filter=status_filter,
+    )
+    return CursorPaginatedAppointmentsResponse(
+        items=[AppointmentResponse.model_validate(item) for item in items],
+        limit=limit,
+        has_more=has_more,
+        next_cursor=next_cursor,
     )

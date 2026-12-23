@@ -2,7 +2,7 @@
 
 A concurrency-safe REST API for a 24/7 clinic appointment booking system built with **FastAPI**, **PostgreSQL (Neon)**, **SQLAlchemy**, and **Alembic**.
 
-> **Project Status:** Phase 4 complete (API, Migrations, Seed Data, Production Hardening, Observability, Tests, Docker, CI/CD & Live Deployment).  
+> **Project Status:** Phase 5 complete (API, Migrations, Seed Data, Production Hardening, Observability, Keyset History Pagination, Tests, Docker, CI/CD & Live Deployment).  
 > **Live API:** [https://clinic-booking-api-pau2.onrender.com](https://clinic-booking-api-pau2.onrender.com) ([OpenAPI Docs](https://clinic-booking-api-pau2.onrender.com/docs) · [Health](https://clinic-booking-api-pau2.onrender.com/health) · [Readiness](https://clinic-booking-api-pau2.onrender.com/health/ready))
 
 ---
@@ -11,7 +11,7 @@ A concurrency-safe REST API for a 24/7 clinic appointment booking system built w
 
 - **API & Validation:** Python 3.12, FastAPI, Pydantic
 - **Database & Migrations:** PostgreSQL 16 (Neon in production), SQLAlchemy, Alembic
-- **Testing & Quality:** pytest (PostgreSQL-backed suite, including multi-threaded concurrency & idempotency tests), Ruff
+- **Testing & Quality:** pytest (109 PostgreSQL-backed tests, including multi-threaded concurrency, idempotency, and `EXPLAIN` index tests), Ruff
 - **Observability:** Pure ASGI `X-Request-ID` propagation, single-line structured JSON request logging, `/health` liveness + `/health/ready` DB readiness probe
 - **Infrastructure & CI/CD:** Docker, Docker Compose, GitHub Actions, Render
 
@@ -29,6 +29,15 @@ The full architectural specification — including ERD, table constraints, SQL i
 - **24/7 Minimum-1-Doctor Coverage:** Supports all public holidays (`ClinicHoliday`), date overrides (`ScheduleOverride`), and doctor leave (`DoctorTimeOff` via `POST /doctors/{id}/time-off`), while enforcing that **at least one doctor is always on shift** for every 30-minute slot of every day (serialized via a transaction-scoped advisory lock on schedule reductions).
 - **Dynamic Availability & Atomic Mutations:** Availability is computed dynamically per request over half-open Nairobi midnight bounds `[day_start, next_day_start)` rather than pre-generating slot tables. Cancellations and reschedules lock the target row with `SELECT ... FOR UPDATE` inside a single transaction so failures leave the original booking untouched.
 - **Production Observability:** Every HTTP response (including `404`, `422`, and unhandled `500` errors) carries an `X-Request-ID` header and emits a single structured JSON log line to stdout (excluding query strings, bodies, and `Idempotency-Key` values). `/health` provides fast DB-free liveness checks while `/health/ready` verifies PostgreSQL connectivity (`200` / `503`).
+- **Keyset-Paginated Patient History:** `GET /patients/{id}/appointments/history` serves full appointment history (past, upcoming, `booked`, and `cancelled`, with optional `?status=` filtering) using opaque base64url `(start_time, id)` keyset cursors backed by the composite index `ix_appointments_patient_start_id` on `(patient_id, start_time DESC, id DESC)` for index-seek pagination (`O(log N + limit)`) without scanning skipped pages or suffering offset drift.
+
+### Deliberate Trade-Off: Fixed 30-Minute Slots vs `EXCLUDE USING gist (tstzrange)`
+
+This API intentionally models appointments as fixed 30-minute slots backed by B-tree partial unique indexes (`uq_doctor_slot_booked` and `uq_patient_slot_booked`) rather than introducing the `btree_gist` extension and `EXCLUDE USING gist` over `tstzrange(start_time, end_time)`:
+
+- **Why B-tree partial unique indexes win here:** Because the service layer enforces strict `:00`/`:30` grid alignment and the database `CHECK` constraint `ck_appointments_duration_30m` enforces a fixed 30-minute duration, equality on `(doctor_id, start_time)` and `(patient_id, start_time)` is mathematically sufficient to prevent all overlapping bookings.
+- **Avoiding unnecessary write & extension overhead:** Adding `btree_gist` + GiST exclusion indexes introduces extension setup and heavier GiST index write/maintenance cost on every insert and update without solving any additional correctness problem for fixed 30-minute slots.
+- **Clean upgrade path:** If the clinic later introduces variable-duration visits (e.g., 15-, 45-, or 60-minute consultations), the migration path is well-defined: relax `ck_appointments_duration_30m`, replace the equality partial unique indexes with `EXCLUDE USING gist (doctor_id WITH =, tstzrange(start_time, end_time, '[)') WITH &&) WHERE (status = 'booked')` (plus the matching patient exclusion constraint), and map PostgreSQL `SQLSTATE 23P01` (`exclusion_violation`) to `409 Conflict`.
 
 ---
 
@@ -44,6 +53,7 @@ The full architectural specification — including ERD, table constraints, SQL i
 | `POST` | `/doctors/{id}/time-off` | Record doctor leave while enforcing the 24/7 minimum-1-doctor coverage guard (`409` if unstaffed) |
 | `POST` | `/patients` | Register a new patient (`409` on duplicate case-insensitive email) |
 | `GET` | `/patients/{id}/appointments` | Paginated upcoming booked appointments sorted by `start_time` |
+| `GET` | `/patients/{id}/appointments/history` | Full patient appointment history (keyset cursor pagination, optional `?status=booked\|cancelled`) |
 | `GET` | `/clinic/holidays?year=YYYY` | List Kenyan public holidays for a year (defaults to current Nairobi year) |
 | `POST` | `/appointments` | Book a 30-minute slot (supports optional `Idempotency-Key` header for safe retries) |
 | `PATCH` | `/appointments/{id}/cancel` | Soft-cancel a booking with a required reason |
@@ -161,6 +171,19 @@ curl -s -X PATCH "http://127.0.0.1:8000/appointments/${APPT_ID}/cancel" \
 curl -s -X POST "http://127.0.0.1:8000/doctors/${DOCTOR_ID}/time-off" \
   -H "Content-Type: application/json" \
   -d "{\"start_time\":\"${DATE}T08:00:00+03:00\",\"end_time\":\"${DATE}T12:00:00+03:00\",\"reason\":\"Conference\"}"
+
+# 10. Book a second slot (13:00 EAT, outside the 08:00–12:00 time off) so Grace has 2 history records,
+#     then walk both pages using keyset cursor pagination (limit=1)
+curl -s -X POST http://127.0.0.1:8000/appointments \
+  -H "Content-Type: application/json" \
+  -d "{\"doctor_id\":\"${DOCTOR_ID}\",\"patient_id\":\"${PATIENT_ID}\",\"start_time\":\"${DATE}T13:00:00+03:00\"}"
+
+PAGE1=$(curl -s "http://127.0.0.1:8000/patients/${PATIENT_ID}/appointments/history?limit=1")
+echo "${PAGE1}"
+NEXT_CURSOR=$(printf '%s' "${PAGE1}" | python3 -c "import sys, json; print(json.load(sys.stdin)['next_cursor'])")
+curl -s -G "http://127.0.0.1:8000/patients/${PATIENT_ID}/appointments/history" \
+  --data-urlencode "limit=1" \
+  --data-urlencode "cursor=${NEXT_CURSOR}"
 ```
 
 ### Live Concurrency & Idempotency Demo
@@ -210,11 +233,12 @@ python3 scripts/demo_concurrency.py --base-url https://clinic-booking-api-pau2.o
 
 I built this project using a structured 4-stage multi-agent workflow — **Planner → Adversarial Plan Reviewer → Builder → Code Reviewer** — where each phase plan was critiqued before implementation and major changes went through an independent review pass before merging to `main`. Treating AI as specialized teammates (one designing and shipping, the other actively trying to break assumptions) produced far better engineering than prompting for code in one shot.
 
-Four concrete moments from this repo show where that workflow actually paid off — and where human judgment still had to steer it:
+Five concrete moments from this repo show where that workflow actually paid off — and where human judgment still had to steer it:
 
 1. **The `24:00:00` midnight trap.** Early on, I pushed to make the clinic genuinely 24/7 with a minimum-1-doctor coverage invariant across weekends and Kenyan public holidays. The first draft modeled `WorkingHours` with PostgreSQL `TIME` columns (`16:00:00` to `24:00:00`). During adversarial plan review, we caught that while PostgreSQL accepts `TIME '24:00:00'`, Python's `datetime.time` caps at `23:59:59.999999` — so evening shifts would either crash on deserialization or silently drop the `23:30–00:00` slot. Pivoting to local minutes since midnight (`0..1440`, multiples of 30) eliminated the boundary bug completely and made `format_minutes_hhmm(1440) -> "24:00"` trivial.
 2. **Real bugs caught by adversarial code review before `main`.** Even with green tests, the Code Reviewer stage caught subtle production hazards: mapping psycopg3's `orig.sqlstate` instead of psycopg2's `pgcode`, rejecting >6 fractional second digits (`10:00:00.0000001+03:00`) before Python's `datetime.fromisoformat()` could silently truncate them, calling `db.refresh()` *before* `db.commit()` so post-commit updates couldn't race into responses, avoiding raw exception tracebacks in request logs (logging only `error_type` so SQL bind parameters containing emails or idempotency keys never leak), and adding a `pg_advisory_xact_lock_shared` lock on bookings/reschedules so they stay 100% parallel with each other while serializing cleanly against exclusive `add_time_off` mutations.
 3. **Why idempotency keys race on the booking index first.** While planning Phase 4's Stripe-style `Idempotency-Key` support, it looked tempting to only handle `UniqueViolation` on `pk_idempotency_keys`. Tracing the actual execution order under `READ COMMITTED` revealed a sharper truth: two identical concurrent retries both miss the initial key lookup and collide on `uq_doctor_slot_booked` (or `uq_patient_slot_booked`) *before* either loser ever touches `idempotency_keys`. Rolling back first so the subsequent `SELECT` runs in a fresh `READ COMMITTED` snapshot — and then re-checking `idempotency_keys` before falling through to `409 Conflict` — turned what would have been a false `409` on concurrent retries into a clean `201` replay with `Idempotency-Replayed: true`.
-4. **Where human judgment led the system.** AI is great at enumerating patterns, but it will happily over-engineer or take shortcuts if you don't hold the line. I insisted on keeping the clinic open 24/7 on holidays (minimum-1-doctor advisory lock) instead of taking the easy path of closing on holidays, drew a strict boundary between Day-1 foundations (partial unique indexes, functional `lower(email)` uniqueness, capped pagination, pooled vs direct Neon URLs) and YAGNI scale features (keyset cursors, GiST exclusion constraints), required real PostgreSQL `threading.Barrier` concurrency tests instead of SQLite mocks, and kept the codebase small and readable enough that I can explain every module line-by-line.
+4. **Deliberately rejecting GiST exclusion indexes (`EXCLUDE USING gist` / `tstzrange`) for fixed 30-minute slots.** It is easy to reach for `btree_gist` and `EXCLUDE USING gist` over `tstzrange(start_time, end_time)` because it sounds more general. We intentionally passed on it: for fixed 30-minute slots aligned to `:00`/`:30`, B-tree partial unique indexes on `(doctor_id, start_time)` and `(patient_id, start_time)` already guarantee zero overlaps with simpler operations and without paying GiST write/maintenance overhead on every booking mutation. Instead of paying that tax prematurely, we documented `EXCLUDE USING gist` on `tstzrange` + `SQLSTATE 23P01` mapping as the exact migration path if the clinic ever introduces variable-length visits.
+5. **Where human judgment led the system.** AI is great at enumerating patterns, but it will happily over-engineer or take shortcuts if you don't hold the line. I insisted on keeping the clinic open 24/7 on holidays (minimum-1-doctor advisory lock) instead of taking the easy path of closing on holidays, drew a strict boundary between Day-1 foundations (partial unique indexes, functional `lower(email)` uniqueness, capped pagination, pooled vs direct Neon URLs) and YAGNI scale features (deferring GiST exclusion constraints until variable durations are actually needed, while implementing keyset cursor pagination once we added the real full-history endpoint), required real PostgreSQL `threading.Barrier` concurrency tests instead of SQLite mocks, and kept the codebase small and readable enough that I can explain every module line-by-line.
 
 The full phase-by-phase engineering log is maintained in **[docs/system-design.md#6-ai-reflection--engineering-log](docs/system-design.md#6-ai-reflection--engineering-log)**.

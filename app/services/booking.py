@@ -2,11 +2,12 @@ import uuid
 from collections import defaultdict
 from datetime import date, datetime, timedelta
 
-from sqlalchemy import delete, func, select, text
+from sqlalchemy import Select, delete, func, select, text, tuple_
 from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.errors import ConflictError, NotFoundError, RuleViolationError
+from app.core.pagination import decode_cursor, encode_cursor
 from app.core.time import (
     MIN_NOTICE,
     MINUTES_PER_DAY,
@@ -367,6 +368,49 @@ def list_patient_appointments(
         .all()
     )
     return list(items), total
+
+
+def _patient_history_stmt(
+    patient_id: uuid.UUID,
+    limit: int,
+    cursor_pos: tuple[datetime, uuid.UUID] | None = None,
+    status_filter: str | None = None,
+) -> Select[tuple[Appointment]]:
+    stmt = select(Appointment).where(Appointment.patient_id == patient_id)
+    if status_filter is not None:
+        stmt = stmt.where(Appointment.status == status_filter)
+    if cursor_pos is not None:
+        cursor_start_time, cursor_id = cursor_pos
+        stmt = stmt.where(
+            tuple_(Appointment.start_time, Appointment.id) < (cursor_start_time, cursor_id)
+        )
+    return stmt.order_by(Appointment.start_time.desc(), Appointment.id.desc()).limit(limit + 1)
+
+
+def list_patient_history(
+    db: Session,
+    *,
+    patient_id: uuid.UUID,
+    limit: int = 20,
+    cursor: str | None = None,
+    status_filter: str | None = None,
+) -> tuple[list[Appointment], bool, str | None]:
+    """List full appointment history for a patient using keyset cursor pagination."""
+    if db.get(Patient, patient_id) is None:
+        raise NotFoundError("Patient not found")
+
+    cursor_pos = decode_cursor(cursor) if cursor is not None else None
+    stmt = _patient_history_stmt(
+        patient_id=patient_id,
+        limit=limit,
+        cursor_pos=cursor_pos,
+        status_filter=status_filter,
+    )
+    rows = list(db.execute(stmt).scalars().all())
+    has_more = len(rows) > limit
+    items = rows[:limit]
+    next_cursor = encode_cursor(items[-1].start_time, items[-1].id) if has_more else None
+    return items, has_more, next_cursor
 
 
 def _acquire_coverage_lock(db: Session) -> None:

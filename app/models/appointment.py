@@ -36,6 +36,12 @@ class Appointment(Base):
             unique=True,
             postgresql_where=text("status = 'booked'"),
         ),
+        Index(
+            "ix_appointments_patient_start_id",
+            "patient_id",
+            text("start_time DESC"),
+            text("id DESC"),
+        ),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)

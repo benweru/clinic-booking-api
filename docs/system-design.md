@@ -1,6 +1,6 @@
 # System Design & Engineering Notes — `clinic-booking-api`
 
-> **Status:** Phase 4 complete (API, Migrations, Seed Data, Production Hardening, Observability, Tests, Docker, CI/CD & Live Deployment).  
+> **Status:** Phase 5 complete (API, Migrations, Seed Data, Production Hardening, Observability, Keyset History Pagination, Tests, Docker, CI/CD & Live Deployment).  
 > **Project overview:** See [README.md](../README.md).
 
 ## Table of Contents
@@ -35,6 +35,7 @@ The API implements the following core capabilities:
 3. **Cancel an appointment** — soft-cancel an active booking with a required non-empty cancellation reason, immediately freeing the slot for rebooking.
 4. **Reschedule an appointment** — atomically move an active booking to a new slot (and optionally a different doctor) in a single database transaction.
 5. **List a patient's upcoming booked appointments** — return future `booked` appointments for a patient, sorted by `start_time` ascending with capped `limit`/`offset` pagination.
+6. **Browse a patient's full appointment history** — return past, upcoming, `booked`, and `cancelled` appointments for a patient (with optional `?status=` filtering) in descending `(start_time, id)` order using strict opaque keyset cursor pagination backed by a composite B-tree index.
 
 ### 1.2 Request Flow
 
@@ -222,6 +223,7 @@ Captures ad-hoc sick leave, vacation, or emergency blocks. Subtracted from avail
   - When `status = 'cancelled'`: `cancelled_at IS NOT NULL AND cancellation_reason IS NOT NULL AND cancellation_reason ~ '\S'` (database defense-in-depth against empty and whitespace-only strings, backing up API-layer Python `.strip()` validation which also strips Unicode whitespace).
   - When `status = 'booked'`: `cancelled_at IS NULL AND cancellation_reason IS NULL`.
 - Partial unique indexes on `(doctor_id, start_time)` and `(patient_id, start_time)` where `status = 'booked'` (detailed in Sections 3.3 and 4).
+- Composite B-tree index `ix_appointments_patient_start_id` on `(patient_id, start_time DESC, id DESC)` backing keyset-paginated full appointment history reads (`GET /patients/{id}/appointments/history`).
 
 ### `IdempotencyKey` (`idempotency_keys`)
 
@@ -338,9 +340,11 @@ Captures ad-hoc sick leave, vacation, or emergency blocks. Subtracted from avail
 - **Capped `limit`/`offset` pagination:** Built into `GET /patients/{id}/appointments` from day 1 (`limit` default `20`, max `100`; `offset` default `0`) to prevent unbounded responses.
 - **Neon pooled vs direct connection URLs:** `DATABASE_URL` (pooled via PgBouncer) for FastAPI workers and `DIRECT_DATABASE_URL` (unpooled) for Alembic migrations.
 
-### Deferred Until Scale Demands It (YAGNI for v1)
-- **Keyset/cursor pagination & full-history index:** When adding an endpoint for full historical appointments (including `cancelled` rows that can share a `start_time`), add a composite index on `(patient_id, start_time, id)` and switch to cursor pagination on `(start_time, id)`.
-- **Variable-length appointments:** Replace equality-based partial unique indexes with PostgreSQL `EXCLUDE USING gist` over `tstzrange(start_time, end_time)` if 15/45/60-minute visits are introduced.
+### Implemented in Phase 5
+- **Keyset/cursor pagination & composite history index:** Added `ix_appointments_patient_start_id` on `(patient_id, start_time DESC, id DESC)` (`0003_patient_history_index`) and `GET /patients/{id}/appointments/history` using strict opaque base64url `(start_time, id)` keyset cursors with `limit + 1` lookahead (`has_more`, `next_cursor`) so historical reads (including multiple cancelled rows sharing a `start_time`) paginate via index seek (`O(log N + limit)`) without scanning skipped pages and without duplicate or skipped rows for unchanged sort keys.
+
+### Deliberately Deferred Until Variable Durations Are Needed
+- **Variable-length appointments (`EXCLUDE USING gist` / `tstzrange`):** With the service layer enforcing `:00`/`:30` grid alignment and `ck_appointments_duration_30m` enforcing the fixed 30-minute duration at the database layer, B-tree partial unique indexes (`uq_doctor_slot_booked`, `uq_patient_slot_booked`) are mathematically sufficient without `btree_gist` extension setup or GiST index write/maintenance overhead. If the clinic later introduces variable-length visits (e.g., 15-, 45-, or 60-minute consultations), relax `ck_appointments_duration_30m`, replace the equality partial unique indexes with `EXCLUDE USING gist (doctor_id WITH =, tstzrange(start_time, end_time, '[)') WITH &&) WHERE (status = 'booked')` (and matching patient constraint), and map PostgreSQL `SQLSTATE 23P01` (`exclusion_violation`) to `409 Conflict`.
 
 ---
 
@@ -425,3 +429,16 @@ This section is a living engineering log updated at the end of each phase to cap
 - **Discoverable directory & live coverage endpoints (`GET /doctors`, `POST /patients`, `GET /clinic/holidays`, `POST /doctors/{id}/time-off`):** Lets evaluators and clients exercise the full 24/7 booking and minimum-1-doctor coverage system end-to-end without memorizing seeded UUIDs, while keeping `GET /doctors` to two queries (no N+1) and formatting `1440` cleanly as `"24:00"`.
 - **Separate `/health` (liveness) and `/health/ready` (DB readiness) + `connect_timeout=10`:** Keeps Render's liveness probe fast and resilient while providing an explicit PostgreSQL readiness check (`SELECT 1` → `200`/`503`) for operational monitoring.
 - **Zero-dependency stdlib concurrency demo (`scripts/demo_concurrency.py`):** Enables anyone with Python 3 to prove `1x 201 / (N-1)x 409`, `Idempotency-Replayed: true`, and clean cancellation against either localhost or the live Render deployment with a single command.
+
+### Phase 5: Patient History & Keyset Cursor Pagination
+
+#### Implementation Highlights
+- **Composite history index (`0003_patient_history_index`):** Added `ix_appointments_patient_start_id` on `(patient_id, start_time DESC, id DESC)` in both `Appointment.__table_args__` and Alembic migration `0003_patient_history_index`, verified with `alembic check` and PostgreSQL `EXPLAIN (FORMAT JSON)` on both page 1 and seek pages.
+- **Strict canonical opaque cursor codec (`app/core/pagination.py`):** Encodes `(start_time_utc_iso, appointment_id)` as compact JSON in unpadded URL-safe base64. `decode_cursor` enforces length (`<= 256`), strict ASCII URL-safe alphabet, canonical UTC ISO-8601 formatting (rejecting naive timestamps, `Z` suffixes, and >6-digit fractional truncation), exact round-trip re-encoding equality, and uniform `422 RuleViolationError("Invalid cursor.")` responses without ever echoing caller input.
+- **Shared query builder & non-breaking route (`GET /patients/{id}/appointments/history`):** Extracted `_patient_history_stmt` so production queries and `EXPLAIN` tests verify the exact same SQLAlchemy statement (`tuple_(Appointment.start_time, Appointment.id) < (cursor_start_time, cursor_id)` with `limit + 1` lookahead), while keeping `GET /patients/{id}/appointments` 100% unchanged. Patient existence (`404`) is checked before cursor validation (`422`).
+
+#### Trade-Offs & Deliberate Decisions
+- **Reschedule crossing a cursor boundary:** If an appointment's `start_time` is rescheduled while a client is mid-walk through history pages, that row can move ahead of or behind the client's current `(start_time, id)` cursor (standard keyset pagination snapshot trade-off vs holding long-lived server-side cursors).
+- **Residual `status` filter on index scan:** Optional `?status=booked|cancelled` filters rows after scanning `ix_appointments_patient_start_id` rather than adding a separate `(patient_id, status, start_time DESC, id DESC)` index, keeping write amplification low for single-patient history sizes.
+- **Extra B-tree index write cost:** Adding `ix_appointments_patient_start_id` adds one B-tree index update on `appointments` inserts and `start_time` reschedules, which is modest and directly buys index-seek pagination (`O(log N + limit)`) without scanning skipped pages and index-ordered scans for full patient history.
+- **Why GiST (`EXCLUDE USING gist` / `tstzrange`) remains deferred:** Because the service layer enforces `:00`/`:30` grid alignment and `ck_appointments_duration_30m` enforces the fixed 30-minute duration at the database layer, B-tree partial unique indexes already guarantee zero overlaps without `btree_gist` setup or GiST index write/maintenance overhead. `EXCLUDE USING gist` on `tstzrange(start_time, end_time, '[)')` + `SQLSTATE 23P01` mapping remains the documented upgrade path if variable-duration visits are ever added.
