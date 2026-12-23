@@ -1,7 +1,7 @@
 import uuid
 from datetime import datetime
 
-from sqlalchemy import DateTime, Index, Text, UniqueConstraint, func, text
+from sqlalchemy import DateTime, Index, Text, func, text
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -21,7 +21,4 @@ class Patient(Base):
         server_default=text("now()"),
     )
 
-    __table_args__ = (
-        UniqueConstraint("email", name="uq_patients_email"),
-        Index("uq_patients_email_lower", func.lower(email), unique=True),
-    )
+    __table_args__ = (Index("uq_patients_email_lower", func.lower(email), unique=True),)

@@ -11,6 +11,7 @@ from app.schemas.appointment import (
     CursorPaginatedAppointmentsResponse,
     PaginatedAppointmentsResponse,
 )
+from app.schemas.errors import ErrorResponse, UnprocessableResponse
 from app.schemas.patient import CreatePatientRequest, PatientResponse
 from app.services.booking import list_patient_appointments, list_patient_history
 from app.services.directory import create_patient
@@ -18,7 +19,15 @@ from app.services.directory import create_patient
 router = APIRouter(prefix="/patients", tags=["patients"])
 
 
-@router.post("", response_model=PatientResponse, status_code=status.HTTP_201_CREATED)
+@router.post(
+    "",
+    response_model=PatientResponse,
+    status_code=status.HTTP_201_CREATED,
+    responses={
+        409: {"model": ErrorResponse, "description": "Patient with this email already exists"},
+        422: {"model": UnprocessableResponse, "description": "Validation error"},
+    },
+)
 def register_patient(
     payload: CreatePatientRequest,
     db: Annotated[Session, Depends(get_db)],
@@ -32,7 +41,17 @@ def register_patient(
     return PatientResponse.model_validate(patient)
 
 
-@router.get("/{patient_id}/appointments", response_model=PaginatedAppointmentsResponse)
+@router.get(
+    "/{patient_id}/appointments",
+    response_model=PaginatedAppointmentsResponse,
+    responses={
+        404: {"model": ErrorResponse, "description": "Patient not found"},
+        422: {
+            "model": UnprocessableResponse,
+            "description": "Invalid patient ID or pagination parameters",
+        },
+    },
+)
 def get_patient_appointments(
     patient_id: UUID,
     db: Annotated[Session, Depends(get_db)],
@@ -58,6 +77,13 @@ def get_patient_appointments(
 @router.get(
     "/{patient_id}/appointments/history",
     response_model=CursorPaginatedAppointmentsResponse,
+    responses={
+        404: {"model": ErrorResponse, "description": "Patient not found"},
+        422: {
+            "model": UnprocessableResponse,
+            "description": "Invalid patient ID, cursor, status, or limit parameter",
+        },
+    },
 )
 def get_patient_appointment_history(
     patient_id: UUID,

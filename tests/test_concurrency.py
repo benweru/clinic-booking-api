@@ -17,11 +17,11 @@ from app.main import create_app
 from app.models.appointment import Appointment
 from app.models.schedule import DoctorTimeOff
 from app.services.booking import (
-    add_time_off,
     book_appointment,
     cancel_appointment,
     reschedule_appointment,
 )
+from app.services.schedule import add_time_off
 from tests.conftest import FROZEN_NOW
 
 
@@ -209,7 +209,7 @@ def test_concurrent_time_off_keeps_one_doctor(
         with test_session_factory() as db:
             barrier.wait()
             try:
-                add_time_off(db, doctor_id, start, end, "Concurrent leave request")
+                add_time_off(db, doctor_id, start, end, "Concurrent leave request", now=FROZEN_NOW)
                 return 200
             except ConflictError:
                 return 409
@@ -246,7 +246,7 @@ def test_concurrent_booking_and_time_off_serialize_cleanly(
         with test_session_factory() as db:
             event.listen(db, "before_flush", _time_off_before_flush)
             try:
-                add_time_off(db, DOCTOR_B_ID, to_start, to_end, "Approved leave")
+                add_time_off(db, DOCTOR_B_ID, to_start, to_end, "Approved leave", now=FROZEN_NOW)
                 return 201
             finally:
                 event.remove(db, "before_flush", _time_off_before_flush)
@@ -271,3 +271,52 @@ def test_concurrent_booking_and_time_off_serialize_cleanly(
     with test_session_factory() as db:
         booked_count = db.execute(select(func.count()).select_from(Appointment)).scalar_one()
         assert booked_count == 0
+
+
+def test_booking_first_then_time_off_returns_409(
+    test_session_factory: sessionmaker[Session],
+) -> None:
+    # Reverse serialization order: booking holds the shared advisory lock first and
+    # commits, then add_time_off acquires the exclusive lock, sees the committed booking,
+    # and rejects with 409 while preserving the booking and persisting no time off.
+    slot_start = datetime(2027, 1, 6, 10, 0, tzinfo=NAIROBI_TZ)
+    to_start = datetime(2027, 1, 6, 8, 0, tzinfo=NAIROBI_TZ)
+    to_end = datetime(2027, 1, 6, 12, 0, tzinfo=NAIROBI_TZ)
+    booking_locked = threading.Event()
+
+    def _booking_before_flush(session: Session, _flush_context, _instances) -> None:
+        if any(isinstance(obj, Appointment) for obj in session.new):
+            booking_locked.set()
+            time.sleep(0.15)
+
+    def _booking_worker() -> int:
+        with test_session_factory() as db:
+            event.listen(db, "before_flush", _booking_before_flush)
+            try:
+                book_appointment(db, DOCTOR_B_ID, PATIENT_1_ID, slot_start, FROZEN_NOW)
+                return 201
+            finally:
+                event.remove(db, "before_flush", _booking_before_flush)
+
+    def _time_off_worker() -> int:
+        assert booking_locked.wait(timeout=10)
+        with test_session_factory() as db:
+            try:
+                add_time_off(db, DOCTOR_B_ID, to_start, to_end, "Late leave", now=FROZEN_NOW)
+                return 201
+            except ConflictError:
+                return 409
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f_booking = pool.submit(_booking_worker)
+        f_time_off = pool.submit(_time_off_worker)
+        booking_status = f_booking.result(timeout=15)
+        time_off_status = f_time_off.result(timeout=15)
+
+    assert booking_status == 201
+    assert time_off_status == 409
+    with test_session_factory() as db:
+        booked_count = db.execute(select(func.count()).select_from(Appointment)).scalar_one()
+        time_off_count = db.execute(select(func.count()).select_from(DoctorTimeOff)).scalar_one()
+        assert booked_count == 1
+        assert time_off_count == 0

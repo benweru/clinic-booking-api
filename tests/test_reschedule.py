@@ -164,3 +164,48 @@ def test_failed_reschedule_preserves_original(
     assert row.status == "booked"
     assert row.doctor_id == DOCTOR_B_ID
     assert row.start_time.astimezone(NAIROBI_TZ) == datetime(2027, 1, 6, 10, 0, tzinfo=NAIROBI_TZ)
+
+
+def test_reschedule_past_appointment_returns_409(
+    client: TestClient,
+    db_session: Session,
+    test_session_factory,
+) -> None:
+    appt = _book(client, DOCTOR_B_ID, PATIENT_1_ID, "2027-01-06T10:00:00+03:00")
+
+    def _client_at(now_dt: datetime) -> TestClient:
+        app = create_app()
+
+        def _get_db():
+            db = test_session_factory()
+            try:
+                yield db
+            finally:
+                db.close()
+
+        app.dependency_overrides[get_db] = _get_db
+        app.dependency_overrides[get_now] = lambda: now_dt
+        return TestClient(app)
+
+    # At start_time (10:00) -> 409 even for a valid future slot (or invalid slot)
+    with _client_at(datetime(2027, 1, 6, 10, 0, tzinfo=NAIROBI_TZ)) as c_start:
+        r_start = c_start.patch(
+            f"/appointments/{appt['id']}/reschedule",
+            json={"start_time": "2027-01-06T14:00:00+03:00"},
+        )
+    assert r_start.status_code == 409
+
+    # After start_time (11:00) -> 409 checked BEFORE target slot validation
+    with _client_at(datetime(2027, 1, 6, 11, 0, tzinfo=NAIROBI_TZ)) as c_after:
+        r_after = c_after.patch(
+            f"/appointments/{appt['id']}/reschedule",
+            json={"start_time": "2027-01-06T11:15:00+03:00"},
+        )
+    assert r_after.status_code == 409
+
+    db_session.expire_all()
+    row = db_session.get(Appointment, uuid.UUID(appt["id"]))
+    assert row is not None
+    assert row.status == "booked"
+    assert row.doctor_id == DOCTOR_B_ID
+    assert row.start_time.astimezone(NAIROBI_TZ) == datetime(2027, 1, 6, 10, 0, tzinfo=NAIROBI_TZ)

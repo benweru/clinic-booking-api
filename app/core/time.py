@@ -1,7 +1,8 @@
 from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
-NAIROBI_TZ = ZoneInfo("Africa/Nairobi")
+CLINIC_TIMEZONE_NAME = "Africa/Nairobi"
+NAIROBI_TZ = ZoneInfo(CLINIC_TIMEZONE_NAME)
 SLOT_DURATION_MINUTES = 30
 SLOT_DURATION = timedelta(minutes=SLOT_DURATION_MINUTES)
 MIN_NOTICE = timedelta(hours=1)

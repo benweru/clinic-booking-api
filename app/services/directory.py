@@ -49,10 +49,7 @@ def create_patient(db: Session, *, name: str, email: str, phone: str) -> Patient
         diag = getattr(orig, "diag", None)
         constraint_name = getattr(diag, "constraint_name", None)
         db.rollback()
-        if sqlstate == "23505" and constraint_name in {
-            "uq_patients_email",
-            "uq_patients_email_lower",
-        }:
+        if sqlstate == "23505" and constraint_name == "uq_patients_email_lower":
             raise ConflictError("A patient with this email already exists.") from exc
         raise
     except Exception:

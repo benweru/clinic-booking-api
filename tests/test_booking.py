@@ -15,7 +15,9 @@ from app.db.seed import (
     PATIENT_1_ID,
     PATIENT_2_ID,
 )
-from app.services.booking import add_time_off, book_appointment
+from app.services.booking import book_appointment
+from app.services.schedule import add_time_off
+from tests.conftest import FROZEN_NOW
 
 
 def test_book_appointment_returns_201_in_nairobi_offset(client: TestClient) -> None:
@@ -123,6 +125,7 @@ def test_book_rejects_slot_during_doctor_time_off(
         start_time=datetime(2027, 1, 6, 10, 0, tzinfo=NAIROBI_TZ),
         end_time=datetime(2027, 1, 6, 12, 0, tzinfo=NAIROBI_TZ),
         reason="Medical conference",
+        now=FROZEN_NOW,
     )
     resp = client.post(
         "/appointments",

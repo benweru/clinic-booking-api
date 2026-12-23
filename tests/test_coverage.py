@@ -16,13 +16,14 @@ from app.models.doctor import Doctor
 from app.models.patient import Patient
 from app.models.schedule import ClinicHoliday, DoctorTimeOff
 from app.models.working_hours import WorkingHours
-from app.services.booking import (
+from app.services.schedule import (
     _verify_date_coverage,
     _verify_recurring_week_coverage,
     add_time_off,
     replace_working_hours,
     set_schedule_override,
 )
+from tests.conftest import FROZEN_NOW
 
 
 def test_seed_covers_all_336_weekly_slots_and_is_idempotent(db_session: Session) -> None:
@@ -75,6 +76,7 @@ def test_sole_doctor_time_off_rejected_with_409_and_nothing_persisted(
             start_time=datetime(2027, 1, 4, 10, 0, tzinfo=NAIROBI_TZ),
             end_time=datetime(2027, 1, 4, 12, 0, tzinfo=NAIROBI_TZ),
             reason="Personal errand",
+            now=FROZEN_NOW,
         )
 
     count = db_session.execute(select(func.count()).select_from(DoctorTimeOff)).scalar_one()
@@ -89,6 +91,7 @@ def test_redundant_time_off_allowed_then_second_doctor_rejected(db_session: Sess
         start_time=datetime(2027, 1, 6, 8, 0, tzinfo=NAIROBI_TZ),
         end_time=datetime(2027, 1, 6, 16, 0, tzinfo=NAIROBI_TZ),
         reason="Annual leave",
+        now=FROZEN_NOW,
     )
     assert to.id is not None
 
@@ -100,6 +103,7 @@ def test_redundant_time_off_allowed_then_second_doctor_rejected(db_session: Sess
             start_time=datetime(2027, 1, 6, 10, 0, tzinfo=NAIROBI_TZ),
             end_time=datetime(2027, 1, 6, 12, 0, tzinfo=NAIROBI_TZ),
             reason="Sick leave",
+            now=FROZEN_NOW,
         )
 
 

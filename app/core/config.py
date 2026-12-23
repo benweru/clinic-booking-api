@@ -22,7 +22,6 @@ class Settings(BaseSettings):
 
     database_url: str = "postgresql+psycopg://postgres:postgres@localhost:55432/clinic"
     direct_database_url: str | None = None
-    clinic_timezone: str = "Africa/Nairobi"
 
     @field_validator("database_url", mode="before")
     @classmethod

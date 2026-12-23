@@ -6,7 +6,8 @@ from sqlalchemy.orm import Session
 
 from app.core.time import NAIROBI_TZ
 from app.db.seed import DOCTOR_A_ID, DOCTOR_B_ID, DOCTOR_D_ID, PATIENT_1_ID
-from app.services.booking import add_time_off, set_schedule_override
+from app.services.schedule import add_time_off, set_schedule_override
+from tests.conftest import FROZEN_NOW
 
 
 def test_availability_excludes_under_notice_booked_and_time_off(
@@ -65,6 +66,7 @@ def test_availability_excludes_under_notice_booked_and_time_off(
         start_time=datetime(2027, 1, 6, 11, 0, tzinfo=NAIROBI_TZ),
         end_time=datetime(2027, 1, 6, 12, 0, tzinfo=NAIROBI_TZ),
         reason="Department meeting",
+        now=FROZEN_NOW,
     )
     resp_wed = client.get(f"/doctors/{DOCTOR_B_ID}/availability", params={"date": "2027-01-06"})
     wed_starts = [s["start_time"] for s in resp_wed.json()["slots"]]

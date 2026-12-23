@@ -25,7 +25,6 @@ services:
       PORT: "8000"
       DATABASE_URL: postgresql+psycopg://postgres:postgres@db:5432/clinic
       DIRECT_DATABASE_URL: postgresql+psycopg://postgres:postgres@db:5432/clinic
-      CLINIC_TIMEZONE: Africa/Nairobi
     ports:
       - "${API_PORT:-8000}:8000"
     depends_on:
@@ -54,7 +53,6 @@ services:
       DATABASE_URL: postgresql+psycopg://postgres:postgres@db:5432/clinic
       DIRECT_DATABASE_URL: postgresql+psycopg://postgres:postgres@db:5432/clinic
       TEST_DATABASE_URL: postgresql+psycopg://postgres:postgres@db:5432/clinic_test
-      CLINIC_TIMEZONE: Africa/Nairobi
     depends_on:
       db:
         condition: service_healthy
