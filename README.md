@@ -211,7 +211,7 @@ python3 scripts/demo_concurrency.py --base-url https://clinic-booking-api-pau2.o
   - `workflow-lint` runs `actionlint` and `zizmor`, and verifies `.github/workflows/actions.lock`, which pins every action to a commit.
   - `image` (`.github/workflows/image.yml`) builds the runtime image once, starts it against PostgreSQL, checks `/version`, runs the booking race and Schemathesis, and scans it with Grype. On `main` it then publishes that same image to GHCR by digest.
   - `ci-ok` passes only if every job above succeeded. A skipped or cancelled job counts as a failure.
-- **On push to `main`:** Only after `ci-ok` passes does the `deploy` job trigger the Render Deploy Hook (`RENDER_DEPLOY_HOOK_URL` with `&ref=${GITHUB_SHA}`) using a non-cancelling concurrency group (`render-deploy-main`).
+- **On push to `main`:** Only after `ci-ok` passes does the `deploy` job run, in the `production` environment and the non-cancelling `render-deploy-main` group. It verifies the image's build attestation, asks Render to deploy that exact digest, waits for `/version` to report the commit, runs read-only smoke tests, and only then moves the `production` image tag. If the new version goes live but fails its smoke tests, it redeploys the previous `production` image, but only when both images have the same Alembic head. The job stays red either way.
 
 After changing dependencies in `pyproject.toml`, run `uv lock` and commit `uv.lock`. After adding or changing a `uses:` line, run `gh actions-lock` ([extension](https://github.com/github/gh-actions-lock)) and commit `actions.lock`. CI fails if either file is out of date.
 
@@ -226,15 +226,14 @@ After changing dependencies in `pyproject.toml`, run `uv lock` and commit `uv.lo
 1. **Create a Neon PostgreSQL project** and copy both connection strings (using the `postgresql+psycopg://` driver prefix):
    - `DATABASE_URL` — Neon **pooled** connection string (used by FastAPI workers).
    - `DIRECT_DATABASE_URL` — Neon **direct (unpooled)** connection string (used by Alembic migrations).
-2. **Create a Render Web Service** connected to this repository:
-   - **Runtime:** Docker (Render builds the final `runtime` stage of `Dockerfile`, which runs as non-root `appuser` and binds uvicorn to `0.0.0.0:$PORT`).
+2. **Point the existing Render Web Service at the GHCR image** (Settings > Build > Source). Image-backed services do not auto-deploy when a tag moves; GitHub Actions triggers each deploy through the deploy hook, passing the exact digest as `imgURL`. After the first verified deploy has moved the `production` tag, set the service image to `ghcr.io/benweru/clinic-booking-api:production` so a restart pulls the last image that passed its smoke tests. Until that tag exists, use the digest or commit tag that `main` published:
+   - **Runtime:** a prebuilt image. The image runs as non-root `appuser` and binds uvicorn to `0.0.0.0:$PORT`.
    - **Health Check Path:** `/health`
-   - **Auto-Deploy:** **Turn OFF** in Render settings so untested commits are never deployed directly; GitHub Actions triggers deploys only after CI passes.
-   - **Environment Variables:** Set `DATABASE_URL` and `DIRECT_DATABASE_URL`.
+   - **Environment Variables:** Set `DATABASE_URL` and `DIRECT_DATABASE_URL`. Leave `GIT_SHA` unset so `/version` reports the commit baked into the image.
    - **Migrations:**
      - On **Render Free tier** (no Pre-Deploy Command): set **Docker Command** to `sh scripts/start.sh` so migrations run before uvicorn starts.
      - On **paid Render tiers**: leave the default Dockerfile `CMD` and set **Pre-Deploy Command** to `alembic upgrade head`.
-3. **Wire the GitHub Actions Deploy Hook:** Copy the Render service's **Deploy Hook URL** and save it as the `RENDER_DEPLOY_HOOK_URL` repository secret in GitHub.
+3. **Wire the GitHub Actions Deploy Hook:** Copy the Render service's **Deploy Hook URL** and save it as the `RENDER_DEPLOY_HOOK_URL` secret of the `production` environment in GitHub, limited to `main`. Image-backed services reject a Git `ref` and expect a URL-encoded `imgURL`.
 4. **Seed Neon once:** After the first deploy finishes running migrations, seed Neon from your local machine (Render Free tier has no SSH or dashboard shell):
    ```bash
    DATABASE_URL="<neon-pooled-url>" DIRECT_DATABASE_URL="<neon-direct-url>" python -m app.db.seed
