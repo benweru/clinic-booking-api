@@ -7,7 +7,7 @@ from sqlalchemy.orm import Session
 from app.api.deps import get_db, get_now
 from app.core.time import to_nairobi
 from app.schemas.clinic import ClinicHolidaysResponse, HolidayResponse
-from app.schemas.errors import UnprocessableResponse
+from app.schemas.errors import RULE_VIOLATION
 from app.services.directory import list_clinic_holidays
 
 router = APIRouter(prefix="/clinic", tags=["clinic"])
@@ -16,9 +16,7 @@ router = APIRouter(prefix="/clinic", tags=["clinic"])
 @router.get(
     "/holidays",
     response_model=ClinicHolidaysResponse,
-    responses={
-        422: {"model": UnprocessableResponse, "description": "Invalid year query parameter"},
-    },
+    responses=RULE_VIOLATION,
 )
 def get_clinic_holidays(
     db: Annotated[Session, Depends(get_db)],

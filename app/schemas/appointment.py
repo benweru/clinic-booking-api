@@ -1,8 +1,13 @@
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from app.schemas.common import NairobiDatetime, StrictAwareDatetime
+from app.schemas.common import (
+    NairobiDatetime,
+    StrictAwareDatetime,
+    documented_text,
+    require_storable_text,
+)
 
 
 class BookAppointmentRequest(BaseModel):
@@ -12,13 +17,12 @@ class BookAppointmentRequest(BaseModel):
 
 
 class CancelAppointmentRequest(BaseModel):
-    reason: str
+    reason: str = Field(json_schema_extra=documented_text(max_length=500))
 
     @field_validator("reason")
     @classmethod
     def _validate_reason(cls, value: str) -> str:
-        if "\x00" in value:
-            raise ValueError("Cancellation reason must not contain NUL characters")
+        require_storable_text(value, "Cancellation reason")
         trimmed = value.strip()
         if not trimmed:
             raise ValueError("Cancellation reason must not be empty or whitespace")

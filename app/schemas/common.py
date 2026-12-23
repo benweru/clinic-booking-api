@@ -2,12 +2,44 @@ import re
 from datetime import date, datetime
 from typing import Annotated, Any
 
-from pydantic import AfterValidator, BeforeValidator
+from pydantic import AfterValidator, BeforeValidator, JsonValue
 
 from app.core.errors import RuleViolationError
 from app.core.time import SLOT_DURATION, clinic_day_bounds, to_nairobi
 
 _EXCESS_FRACTIONAL_SECONDS_RE = re.compile(r"[.,]\d{7,}")
+_CALENDAR_DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}", re.ASCII)
+
+
+# Whitespace as str.strip() and Python's \s see it, spelled out because JSON Schema patterns use
+# the ECMAScript \s, which leaves out these control characters. NUL is never allowed.
+_BLANK = r"\s\u0000\u001c-\u001f\u0085"
+TEXT_PATTERN = rf"^[^\u0000]*[^{_BLANK}][^\u0000]*$"
+EMAIL_PATTERN = rf"^[^@{_BLANK}]+@[^@{_BLANK}]+\.[^@{_BLANK}]+$"
+
+
+def documented_text(
+    max_length: int | None = None, pattern: str = TEXT_PATTERN
+) -> dict[str, JsonValue]:
+    """Describe a trimmed, non-blank, NUL-free string in OpenAPI without changing validation.
+
+    Length is enforced after trimming, so Field(max_length=...) would reject padded input that
+    the validators accept.
+    """
+    schema: dict[str, JsonValue] = {"minLength": 1, "pattern": pattern}
+    if max_length is not None:
+        schema["maxLength"] = max_length
+    return schema
+
+
+def require_storable_text(value: str, label: str) -> None:
+    """Reject strings PostgreSQL cannot store: NULs and lone surrogates such as "\\ud800"."""
+    if "\x00" in value:
+        raise ValueError(f"{label} must not contain NUL characters")
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise ValueError(f"{label} must be valid Unicode text") from exc
 
 
 def _parse_strict_iso_aware_datetime(value: Any) -> datetime:
@@ -43,6 +75,13 @@ def _parse_strict_iso_aware_datetime(value: Any) -> datetime:
     return dt_nairobi
 
 
+def _require_calendar_date_format(value: Any) -> Any:
+    # Pydantic also reads numeric strings as Unix timestamps, so ?date=0 meant 1970-01-01.
+    if isinstance(value, str) and _CALENDAR_DATE_RE.fullmatch(value) is None:
+        raise ValueError("Date must be in YYYY-MM-DD format")
+    return value
+
+
 def _validate_calendar_date(value: date) -> date:
     clinic_day_bounds(value)
     return value
@@ -50,7 +89,11 @@ def _validate_calendar_date(value: date) -> date:
 
 StrictAwareDatetime = Annotated[datetime, BeforeValidator(_parse_strict_iso_aware_datetime)]
 NairobiDatetime = Annotated[datetime, AfterValidator(to_nairobi)]
-SafeClinicDate = Annotated[date, AfterValidator(_validate_calendar_date)]
+SafeClinicDate = Annotated[
+    date,
+    BeforeValidator(_require_calendar_date_format),
+    AfterValidator(_validate_calendar_date),
+]
 
 
 def validate_idempotency_key(value: str | None) -> str | None:

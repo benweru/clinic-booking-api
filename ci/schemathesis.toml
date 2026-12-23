@@ -1,0 +1,98 @@
+# Contract fuzzing for the built image. Run by ci/verify-image.sh.
+#
+# Every Schemathesis check stays enabled. The only exclusions are the ones marked
+# EXCEPTION below, each limited to one check on one operation.
+
+seed = 20261223
+workers = 1
+continue-on-failure = true
+request-timeout = 15
+max-failures = 50
+# Fail if fuzzing stops reaching the booking logic, instead of passing on a pile of 404s.
+warnings = { fail-on = ["missing_test_data", "dictionary_mismatch", "unmatched_filter"] }
+
+[generation]
+mode = "all"
+max-examples = 100
+database = "none"
+
+# Random UUIDs and timestamps never form a bookable request, so sample real ones.
+# The IDs come from app/db/seed.py. FUZZ_BOOKING_DATE is a future Monday, when this doctor
+# (Dr. Brian Kamau) always works 08:00 to 16:00.
+[dictionaries.doctors]
+values = ["3007318e-9156-5f48-8588-beee7b872399"]
+
+[dictionaries.patients]
+values = [
+    "1cb627d3-0c66-5d0f-a8a4-5820da783abe",
+    "a6eab26e-631f-5547-836d-0b8cabffb97d",
+    "8ae7e375-a9df-5a1e-8699-b6cc71e1d545",
+]
+
+[dictionaries.slots]
+from-operation = "GET /doctors/{doctor_id}/availability"
+pointer = "/slots/*/start_time"
+parameters = { "path.doctor_id" = "3007318e-9156-5f48-8588-beee7b872399", "query.date" = "${FUZZ_BOOKING_DATE}" }
+
+# Booked by ci/verify-image.sh just before fuzzing.
+[dictionaries.appointments]
+from-operation = "GET /patients/{patient_id}/appointments"
+pointer = "/items/*/id"
+parameters = { "path.patient_id" = "1cb627d3-0c66-5d0f-a8a4-5820da783abe" }
+
+# EXCEPTION: a well-formed booking can still break a rule OpenAPI cannot express (30-minute
+# alignment, one hour of notice, the doctor's shift, time off). 422 is the documented answer.
+[[operations]]
+include-name = "POST /appointments"
+checks.positive_data_acceptance.expected-statuses = ["2xx", 404, 409, 422]
+[operations.parameters]
+"body.doctor_id" = { dictionary = "doctors", probability = 0.9 }
+"body.patient_id" = { dictionary = "patients", probability = 0.9 }
+"body.start_time" = { dictionary = "slots", probability = 0.9 }
+
+# Sample real appointment IDs so GET/cancel/reschedule reach stored rows.
+[[operations]]
+include-name = "GET /appointments/{appointment_id}"
+[operations.parameters]
+"path.appointment_id" = { dictionary = "appointments", probability = 0.9 }
+
+# EXCEPTION: cancelling a started or already cancelled appointment is 409. Schema-valid
+# input cannot express those state rules.
+[[operations]]
+include-name = "PATCH /appointments/{appointment_id}/cancel"
+checks.positive_data_acceptance.expected-statuses = ["2xx", 404, 409, 422]
+[operations.parameters]
+"path.appointment_id" = { dictionary = "appointments", probability = 0.9 }
+
+# EXCEPTION: same booking rules as above, plus 409 when the appointment has already started.
+[[operations]]
+include-name = "PATCH /appointments/{appointment_id}/reschedule"
+checks.positive_data_acceptance.expected-statuses = ["2xx", 404, 409, 422]
+[operations.parameters]
+"path.appointment_id" = { dictionary = "appointments", probability = 0.9 }
+"body.doctor_id" = { dictionary = "doctors", probability = 0.9 }
+"body.start_time" = { dictionary = "slots", probability = 0.9 }
+
+# Future window on FUZZ_BOOKING_DATE. Random date-times are almost always in the past, and
+# time off that ends in the past is 422.
+[dictionaries.time_off_starts]
+values = ["${FUZZ_TIME_OFF_START}"]
+
+[dictionaries.time_off_ends]
+values = ["${FUZZ_TIME_OFF_END}"]
+
+# EXCEPTION: "end_time after start_time" and "at most 31 days" compare two fields, which
+# JSON Schema cannot express. Past windows and overlapping time off are also 422.
+[[operations]]
+include-name = "POST /doctors/{doctor_id}/time-off"
+checks.positive_data_acceptance.expected-statuses = ["2xx", 404, 409, 422]
+[operations.parameters]
+"path.doctor_id" = { dictionary = "doctors", probability = 0.9 }
+"body.start_time" = { dictionary = "time_off_starts", probability = 0.9 }
+"body.end_time" = { dictionary = "time_off_ends", probability = 0.9 }
+
+# EXCEPTION: cursors are opaque tokens issued by the API. The schema can describe their
+# alphabet, not which ones are genuine, so an invented cursor is correctly rejected.
+[[operations]]
+include-name = "GET /patients/{patient_id}/appointments/history"
+checks.positive_data_acceptance.expected-statuses = ["2xx", 404, 422]

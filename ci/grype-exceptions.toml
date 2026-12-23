@@ -1,0 +1,10 @@
+# Vulnerabilities the image scan is allowed to ignore. Empty is the normal state.
+#
+# Every entry needs all four fields. The scan fails once an entry expires, and an entry may
+# last at most 90 days. Example:
+#
+# [[exception]]
+# vulnerability = "CVE-2027-0001"
+# package = "libexample"
+# reason = "Only reachable through a feature this API never calls; fix pending in Debian"
+# expires = 2027-01-31
