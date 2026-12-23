@@ -77,6 +77,9 @@ print(date.today() + timedelta(days=int(sys.argv[1])))' "$offset")
 done
 [ "$(jq length <<<"$slots")" = 4 ] || fail "no day with four open slots in the next three weeks"
 export FUZZ_BOOKING_DATE
+# Time off that ends in the past is 422, so give the fuzzer a future window on the same day.
+export FUZZ_TIME_OFF_START="${FUZZ_BOOKING_DATE}T18:00:00+03:00"
+export FUZZ_TIME_OFF_END="${FUZZ_BOOKING_DATE}T20:00:00+03:00"
 echo "Booking on $FUZZ_BOOKING_DATE"
 jq -c --arg d "$doctor" --arg p "$patient" \
   '.[] | {doctor_id: $d, patient_id: $p, start_time}' <<<"$slots" |
@@ -86,7 +89,8 @@ jq -c --arg d "$doctor" --arg p "$patient" \
   done
 
 echo "== Fuzz the API against its OpenAPI schema"
-docker run --rm --network "$DOCKER_NETWORK" --env FUZZ_BOOKING_DATE \
+docker run --rm --network "$DOCKER_NETWORK" \
+  --env FUZZ_BOOKING_DATE --env FUZZ_TIME_OFF_START --env FUZZ_TIME_OFF_END \
   --volume "$PWD/ci/schemathesis.toml:/config/schemathesis.toml:ro" \
   "$SCHEMATHESIS_IMAGE" --config-file /config/schemathesis.toml \
   run "http://${name}:8000/openapi.json" 2>&1 | tee "$log_dir/schemathesis.log"
