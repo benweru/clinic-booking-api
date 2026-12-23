@@ -50,7 +50,21 @@ checks.positive_data_acceptance.expected-statuses = ["2xx", 404, 409, 422]
 "body.patient_id" = { dictionary = "patients", probability = 0.9 }
 "body.start_time" = { dictionary = "slots", probability = 0.9 }
 
-# EXCEPTION: same booking rules as above.
+# Sample real appointment IDs so GET/cancel/reschedule reach stored rows.
+[[operations]]
+include-name = "GET /appointments/{appointment_id}"
+[operations.parameters]
+"path.appointment_id" = { dictionary = "appointments", probability = 0.9 }
+
+# EXCEPTION: cancelling a started or already cancelled appointment is 409. Schema-valid
+# input cannot express those state rules.
+[[operations]]
+include-name = "PATCH /appointments/{appointment_id}/cancel"
+checks.positive_data_acceptance.expected-statuses = ["2xx", 404, 409, 422]
+[operations.parameters]
+"path.appointment_id" = { dictionary = "appointments", probability = 0.9 }
+
+# EXCEPTION: same booking rules as above, plus 409 when the appointment has already started.
 [[operations]]
 include-name = "PATCH /appointments/{appointment_id}/reschedule"
 checks.positive_data_acceptance.expected-statuses = ["2xx", 404, 409, 422]
@@ -59,11 +73,23 @@ checks.positive_data_acceptance.expected-statuses = ["2xx", 404, 409, 422]
 "body.doctor_id" = { dictionary = "doctors", probability = 0.9 }
 "body.start_time" = { dictionary = "slots", probability = 0.9 }
 
+# Future window on FUZZ_BOOKING_DATE. Random date-times are almost always in the past, and
+# time off that ends in the past is 422.
+[dictionaries.time_off_starts]
+values = ["${FUZZ_TIME_OFF_START}"]
+
+[dictionaries.time_off_ends]
+values = ["${FUZZ_TIME_OFF_END}"]
+
 # EXCEPTION: "end_time after start_time" and "at most 31 days" compare two fields, which
-# JSON Schema cannot express.
+# JSON Schema cannot express. Past windows and overlapping time off are also 422.
 [[operations]]
 include-name = "POST /doctors/{doctor_id}/time-off"
 checks.positive_data_acceptance.expected-statuses = ["2xx", 404, 409, 422]
+[operations.parameters]
+"path.doctor_id" = { dictionary = "doctors", probability = 0.9 }
+"body.start_time" = { dictionary = "time_off_starts", probability = 0.9 }
+"body.end_time" = { dictionary = "time_off_ends", probability = 0.9 }
 
 # EXCEPTION: cursors are opaque tokens issued by the API. The schema can describe their
 # alphabet, not which ones are genuine, so an invented cursor is correctly rejected.
