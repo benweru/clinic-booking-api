@@ -198,6 +198,35 @@ def _map_booking_conflict(exc: DBAPIError, *, allow_deadlock: bool = False) -> N
         raise ConflictError("Concurrent reschedule conflict; please retry") from exc
 
 
+def _insert_booking(
+    db: Session,
+    doctor_id: uuid.UUID,
+    patient_id: uuid.UUID,
+    start_time: datetime,
+    now: datetime,
+) -> Appointment:
+    """Validate and flush a new booked appointment without committing."""
+    if db.get(Doctor, doctor_id) is None:
+        raise NotFoundError("Doctor not found")
+    if db.get(Patient, patient_id) is None:
+        raise NotFoundError("Patient not found")
+
+    _acquire_shared_coverage_lock(db)
+    start_nairobi, end_nairobi = validate_slot(db, doctor_id, start_time, now)
+
+    appointment = Appointment(
+        doctor_id=doctor_id,
+        patient_id=patient_id,
+        start_time=start_nairobi,
+        end_time=end_nairobi,
+        status="booked",
+    )
+    db.add(appointment)
+    db.flush()
+    db.refresh(appointment)
+    return appointment
+
+
 def book_appointment(
     db: Session,
     doctor_id: uuid.UUID,
@@ -207,23 +236,13 @@ def book_appointment(
 ) -> Appointment:
     """Book a 30-minute slot, relying on PostgreSQL partial unique indexes for concurrency."""
     try:
-        if db.get(Doctor, doctor_id) is None:
-            raise NotFoundError("Doctor not found")
-        if db.get(Patient, patient_id) is None:
-            raise NotFoundError("Patient not found")
-
-        start_nairobi, end_nairobi = validate_slot(db, doctor_id, start_time, now)
-
-        appointment = Appointment(
+        appointment = _insert_booking(
+            db,
             doctor_id=doctor_id,
             patient_id=patient_id,
-            start_time=start_nairobi,
-            end_time=end_nairobi,
-            status="booked",
+            start_time=start_time,
+            now=now,
         )
-        db.add(appointment)
-        db.flush()
-        db.refresh(appointment)
         db.commit()
         return appointment
     except IntegrityError as exc:
@@ -287,6 +306,7 @@ def reschedule_appointment(
         if target_doctor_id != appointment.doctor_id and db.get(Doctor, target_doctor_id) is None:
             raise NotFoundError("Doctor not found")
 
+        _acquire_shared_coverage_lock(db)
         start_nairobi, end_nairobi = validate_slot(
             db, target_doctor_id, new_start_time, now_nairobi
         )
@@ -352,6 +372,13 @@ def list_patient_appointments(
 def _acquire_coverage_lock(db: Session) -> None:
     db.execute(
         text("SELECT pg_advisory_xact_lock(:key)"),
+        {"key": SCHEDULE_COVERAGE_LOCK_KEY},
+    )
+
+
+def _acquire_shared_coverage_lock(db: Session) -> None:
+    db.execute(
+        text("SELECT pg_advisory_xact_lock_shared(:key)"),
         {"key": SCHEDULE_COVERAGE_LOCK_KEY},
     )
 

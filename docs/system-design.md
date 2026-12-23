@@ -1,6 +1,6 @@
 # System Design & Engineering Notes — `clinic-booking-api`
 
-> **Status:** Phase 3 complete (API, Migrations, Seed Data, Tests, Docker, CI/CD & Deployment Prep).  
+> **Status:** Phase 4 complete (API, Migrations, Seed Data, Production Hardening, Observability, Tests, Docker, CI/CD & Live Deployment).  
 > **Project overview:** See [README.md](../README.md).
 
 ## Table of Contents
@@ -120,6 +120,14 @@ erDiagram
         timestamptz created_at
         timestamptz updated_at
     }
+
+    IDEMPOTENCY_KEY {
+        text key PK
+        text request_hash
+        smallint status_code
+        jsonb response_body
+        timestamptz created_at
+    }
 ```
 
 ### `Doctor` (`doctors`)
@@ -214,6 +222,21 @@ Captures ad-hoc sick leave, vacation, or emergency blocks. Subtracted from avail
   - When `status = 'cancelled'`: `cancelled_at IS NOT NULL AND cancellation_reason IS NOT NULL AND cancellation_reason ~ '\S'` (database defense-in-depth against empty and whitespace-only strings, backing up API-layer Python `.strip()` validation which also strips Unicode whitespace).
   - When `status = 'booked'`: `cancelled_at IS NULL AND cancellation_reason IS NULL`.
 - Partial unique indexes on `(doctor_id, start_time)` and `(patient_id, start_time)` where `status = 'booked'` (detailed in Sections 3.3 and 4).
+
+### `IdempotencyKey` (`idempotency_keys`)
+
+| Field | Type | Constraints / Notes |
+| --- | --- | --- |
+| `key` | `TEXT` | Primary key (`pk_idempotency_keys`), trimmed caller-supplied `Idempotency-Key` (`1..255` chars) |
+| `request_hash` | `TEXT` | `NOT NULL`, SHA-256 of canonical `[doctor_id, patient_id, start_time_utc_iso]` |
+| `status_code` | `SMALLINT` | `NOT NULL`, stored HTTP status code (`201`) |
+| `response_body` | `JSONB` | `NOT NULL`, serialized `AppointmentResponse` JSON payload |
+| `created_at` | `TIMESTAMPTZ` | `NOT NULL`, default `now()` |
+
+**Idempotency & Concurrency Semantics:**
+- Checked *before* slot validation so legitimate retries replay cleanly even after the 1-hour notice window passes or after a booking is later cancelled.
+- Inserted in the same database transaction as the `Appointment` row; failed `404`/`422`/`409` attempts never persist a key.
+- Under concurrent retries, a losing request can hit `uq_doctor_slot_booked` or `uq_patient_slot_booked` *before* touching `idempotency_keys`. On `SQLSTATE 23505` for any of those three constraints, the service rolls back first (opening a fresh `READ COMMITTED` snapshot), re-queries `idempotency_keys` by `key`, replays `201` with `Idempotency-Replayed: true` if `request_hash` matches, returns `409` on payload mismatch, or maps to the underlying booking conflict if no key exists.
 
 ---
 
@@ -383,3 +406,22 @@ This section is a living engineering log updated at the end of each phase to cap
 - **Multi-stage `Dockerfile` (`base` → `dev` → `runtime` last):** Keeps production images free of dev dependencies (`pytest`, `httpx`, `ruff`) and `tests/` while letting Render build the final `runtime` stage directly without requiring custom target configuration.
 - **Dedicated `test` profile in `docker-compose.yml` + `initdb` SQL script:** Initializing `clinic_test` via `docker/initdb/01-create-test-db.sql` and running tests via `docker compose --profile test run --rm test` keeps normal `docker compose up` lean while giving contributors one-command containerized test execution against an isolated `_test` database.
 - **Migration-free default `CMD` + explicit `scripts/start.sh`:** Avoids running migrations inside every scaled replica automatically on multi-instance paid deployments, while still giving local Docker Compose and Render Free tier a single reliable `sh scripts/start.sh` entrypoint.
+
+### Phase 4: Production Hardening, Discoverability & Observability
+
+#### Research and Insights
+- **Concurrent idempotency retries collide on the booking index first:** When two identical `POST /appointments` requests arrive simultaneously with the same `Idempotency-Key`, both miss the pre-insert key lookup and race on `uq_doctor_slot_booked` (or `uq_patient_slot_booked`) inside PostgreSQL before the loser ever inserts into `idempotency_keys`. Rolling back first so the follow-up lookup executes in a fresh `READ COMMITTED` transaction allows the loser to see the winner's committed `IdempotencyKey` row and return a `201` replay instead of a spurious `409 Conflict`.
+- **Canonical UTC hashing for idempotency payloads:** Hashing `[doctor_id, patient_id, start_time.astimezone(UTC).isoformat()]` ensures that equivalent timestamps expressed with different offsets (e.g., `10:00:00+03:00` vs `07:00:00Z`) are treated as identical retries rather than payload mismatches.
+- **Pure ASGI middleware vs `BaseHTTPMiddleware`:** Implementing `RequestContextMiddleware` directly over ASGI avoids `BaseHTTPMiddleware` body-streaming overhead and guarantees `X-Request-ID` injection and single-line JSON request logging on every response path, including unhandled `500` errors.
+
+#### Mistakes and Pitfalls Caught Early
+- **Alembic `fileConfig` disabling application loggers:** `alembic/env.py` called `fileConfig(config.config_file_name)` with the default `disable_existing_loggers=True`, which would silently mute `"app.request"` whenever migrations run in-process (e.g., during pytest). Passing `disable_existing_loggers=False` preserves request logging cleanly.
+- **Duplicate log handlers across `create_app()` calls:** Guarding handler attachment on `"app.request"` prevents tests that instantiate multiple FastAPI apps from emitting duplicated JSON log lines.
+- **Safe structured error logging (no traceback/PII leakage):** Instead of logging raw exception tracebacks or `str(exc)` (which can contain SQL bind parameters such as patient emails/phones or idempotency keys), `RequestContextMiddleware` records only `error_type = type(exc).__name__` on the single JSON `"app.request"` log line and returns `500 {"detail": "Internal server error"}` with `X-Request-ID`.
+- **Shared vs exclusive advisory locking for booking vs schedule mutations:** `_insert_booking` and `reschedule_appointment` acquire `pg_advisory_xact_lock_shared` before `validate_slot` using the same lock key as `pg_advisory_xact_lock` on `add_time_off`/`set_schedule_override`/`replace_working_hours`, keeping concurrent bookings 100% parallel while preventing TOCTOU races with concurrent time-off additions.
+- **Database-level case-insensitive patient email uniqueness:** Added functional unique index `uq_patients_email_lower` on `patients (lower(email))` in `0002_idempotency_keys` so even legacy mixed-case rows cannot collide with lowercased `POST /patients` inserts.
+
+#### Pivotal Decisions and Why
+- **Discoverable directory & live coverage endpoints (`GET /doctors`, `POST /patients`, `GET /clinic/holidays`, `POST /doctors/{id}/time-off`):** Lets evaluators and clients exercise the full 24/7 booking and minimum-1-doctor coverage system end-to-end without memorizing seeded UUIDs, while keeping `GET /doctors` to two queries (no N+1) and formatting `1440` cleanly as `"24:00"`.
+- **Separate `/health` (liveness) and `/health/ready` (DB readiness) + `connect_timeout=10`:** Keeps Render's liveness probe fast and resilient while providing an explicit PostgreSQL readiness check (`SELECT 1` → `200`/`503`) for operational monitoring.
+- **Zero-dependency stdlib concurrency demo (`scripts/demo_concurrency.py`):** Enables anyone with Python 3 to prove `1x 201 / (N-1)x 409`, `Idempotency-Replayed: true`, and clean cancellation against either localhost or the live Render deployment with a single command.
