@@ -40,7 +40,13 @@ package = false
 exclude-newer = "7 days"
 # starlette 1.11.2 (released 2026-12-19) fixes CVE-2026-155725, CVE-2026-155940,
 # CVE-2026-156195 and CVE-2026-152758. Remove this after 2026-12-26, then run uv lock.
-exclude-newer-package = { starlette = false }
+# psycopg and psycopg-binary 3.3.11 (released 2026-12-23) fix a UUID first-use race
+# in get_dumper(). On 3.3.10 the documented interleaving raises
+# ProgrammingError: cannot adapt type 'UUID', which a booking client sees as HTTP 500
+# on a first booking after a restart. Remove these after 2026-12-30, then run uv lock.
+exclude-newer-package = { starlette = false, psycopg = false, "psycopg-binary" = false }
+# Keep the race fix even if a later psycopg release appears before the cooldown ends.
+constraint-dependencies = ["psycopg==3.3.11", "psycopg-binary==3.3.11"]
 
 [tool.ruff]
 line-length = 100
