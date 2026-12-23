@@ -7,7 +7,7 @@ from uuid import UUID
 
 from app.core.errors import RuleViolationError
 
-_MAX_CURSOR_LENGTH = 256
+MAX_CURSOR_LENGTH = 256
 _URLSAFE_B64_NO_PAD_RE = re.compile(r"[A-Za-z0-9_-]+", re.ASCII)
 
 
@@ -26,7 +26,7 @@ def decode_cursor(raw: str) -> tuple[datetime, UUID]:
     """Strictly decode and canonical-verify an opaque keyset cursor."""
     if (
         not raw
-        or len(raw) > _MAX_CURSOR_LENGTH
+        or len(raw) > MAX_CURSOR_LENGTH
         or len(raw) % 4 == 1
         or _URLSAFE_B64_NO_PAD_RE.fullmatch(raw) is None
     ):

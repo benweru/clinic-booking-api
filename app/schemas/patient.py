@@ -1,23 +1,32 @@
 import re
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from app.schemas.common import NairobiDatetime
+from app.schemas.common import (
+    EMAIL_PATTERN,
+    NairobiDatetime,
+    documented_text,
+    require_storable_text,
+)
 
 _EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
 
 class CreatePatientRequest(BaseModel):
-    name: str
-    email: str
-    phone: str
+    name: str = Field(json_schema_extra=documented_text(max_length=200))
+    email: str = Field(
+        json_schema_extra=documented_text(
+            max_length=255,
+            pattern=EMAIL_PATTERN,
+        )
+    )
+    phone: str = Field(json_schema_extra=documented_text(max_length=50))
 
     @field_validator("name")
     @classmethod
     def _validate_name(cls, value: str) -> str:
-        if "\x00" in value:
-            raise ValueError("Name must not contain NUL characters")
+        require_storable_text(value, "Name")
         trimmed = value.strip()
         if not trimmed:
             raise ValueError("Name must not be empty or whitespace")
@@ -28,8 +37,7 @@ class CreatePatientRequest(BaseModel):
     @field_validator("email")
     @classmethod
     def _validate_email(cls, value: str) -> str:
-        if "\x00" in value:
-            raise ValueError("Email must not contain NUL characters")
+        require_storable_text(value, "Email")
         trimmed = value.strip().lower()
         if not trimmed:
             raise ValueError("Email must not be empty or whitespace")
@@ -42,8 +50,7 @@ class CreatePatientRequest(BaseModel):
     @field_validator("phone")
     @classmethod
     def _validate_phone(cls, value: str) -> str:
-        if "\x00" in value:
-            raise ValueError("Phone must not contain NUL characters")
+        require_storable_text(value, "Phone")
         trimmed = value.strip()
         if not trimmed:
             raise ValueError("Phone must not be empty or whitespace")

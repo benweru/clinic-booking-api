@@ -39,6 +39,7 @@ COPY README.md alembic.ini ./
 COPY alembic/ ./alembic/
 COPY app/ ./app/
 COPY scripts/ ./scripts/
+COPY ci/ ./ci/
 COPY tests/ ./tests/
 
 USER appuser
@@ -66,3 +67,11 @@ USER appuser
 EXPOSE 8000
 
 CMD ["sh", "-c", "exec uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8000} --no-access-log"]
+
+# The commit this image was built from, reported by GET /version. CI passes GIT_SHA; local
+# builds report "unknown". Kept last so a new commit does not invalidate earlier layers.
+ARG GIT_SHA=unknown
+ENV GIT_SHA=${GIT_SHA}
+LABEL org.opencontainers.image.title="clinic-booking-api" \
+      org.opencontainers.image.source="https://github.com/benweru/clinic-booking-api" \
+      org.opencontainers.image.revision="${GIT_SHA}"

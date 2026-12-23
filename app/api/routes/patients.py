@@ -6,12 +6,13 @@ from fastapi import APIRouter, Depends, Query, status
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_db, get_now
+from app.core.pagination import MAX_CURSOR_LENGTH
 from app.schemas.appointment import (
     AppointmentResponse,
     CursorPaginatedAppointmentsResponse,
     PaginatedAppointmentsResponse,
 )
-from app.schemas.errors import ErrorResponse, UnprocessableResponse
+from app.schemas.errors import CONFLICT, MALFORMED_BODY, NOT_FOUND, RULE_VIOLATION
 from app.schemas.patient import CreatePatientRequest, PatientResponse
 from app.services.booking import list_patient_appointments, list_patient_history
 from app.services.directory import create_patient
@@ -23,10 +24,7 @@ router = APIRouter(prefix="/patients", tags=["patients"])
     "",
     response_model=PatientResponse,
     status_code=status.HTTP_201_CREATED,
-    responses={
-        409: {"model": ErrorResponse, "description": "Patient with this email already exists"},
-        422: {"model": UnprocessableResponse, "description": "Validation error"},
-    },
+    responses={**MALFORMED_BODY, **CONFLICT, **RULE_VIOLATION},
 )
 def register_patient(
     payload: CreatePatientRequest,
@@ -44,13 +42,7 @@ def register_patient(
 @router.get(
     "/{patient_id}/appointments",
     response_model=PaginatedAppointmentsResponse,
-    responses={
-        404: {"model": ErrorResponse, "description": "Patient not found"},
-        422: {
-            "model": UnprocessableResponse,
-            "description": "Invalid patient ID or pagination parameters",
-        },
-    },
+    responses={**NOT_FOUND, **RULE_VIOLATION},
 )
 def get_patient_appointments(
     patient_id: UUID,
@@ -77,19 +69,23 @@ def get_patient_appointments(
 @router.get(
     "/{patient_id}/appointments/history",
     response_model=CursorPaginatedAppointmentsResponse,
-    responses={
-        404: {"model": ErrorResponse, "description": "Patient not found"},
-        422: {
-            "model": UnprocessableResponse,
-            "description": "Invalid patient ID, cursor, status, or limit parameter",
-        },
-    },
+    responses={**NOT_FOUND, **RULE_VIOLATION},
 )
 def get_patient_appointment_history(
     patient_id: UUID,
     db: Annotated[Session, Depends(get_db)],
     limit: Annotated[int, Query(ge=1, le=100)] = 20,
-    cursor: Annotated[str | None, Query()] = None,
+    cursor: Annotated[
+        str | None,
+        Query(
+            description="Opaque next_cursor from the previous page",
+            json_schema_extra={
+                "minLength": 1,
+                "maxLength": MAX_CURSOR_LENGTH,
+                "pattern": "^[A-Za-z0-9_-]+$",
+            },
+        ),
+    ] = None,
     status_filter: Annotated[Literal["booked", "cancelled"] | None, Query(alias="status")] = None,
 ) -> CursorPaginatedAppointmentsResponse:
     items, has_more, next_cursor = list_patient_history(
