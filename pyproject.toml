@@ -30,6 +30,11 @@ dev = [
 [tool.setuptools.packages.find]
 include = ["app*"]
 
+[tool.uv]
+# The app runs from the source tree, so uv installs only locked dependencies.
+# Building the project itself would pull in a setuptools that uv.lock does not pin.
+package = false
+
 [tool.ruff]
 line-length = 100
 target-version = "py312"
