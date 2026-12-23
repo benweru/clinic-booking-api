@@ -70,10 +70,8 @@ jobs:
         run: uv run --no-sync python -m app.db.seed
 
   # Types, tests with a coverage floor, migration safety and dependency review.
-  # zizmor prefers $/ to ./ here, but actionlint 1.7.12 rejects $/ (rhysd/actionlint#711).
-  # Both forms run the called workflow from this same commit.
   quality:
-    uses: ./.github/workflows/quality.yml # zizmor: ignore[self-repository]
+    uses: $/.github/workflows/quality.yml
 
   workflow-lint:
     runs-on: ubuntu-24.04

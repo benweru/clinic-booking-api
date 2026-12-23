@@ -83,7 +83,7 @@ branch = true
 concurrency = ["thread"]
 
 [tool.coverage.report]
-# Measured 92.90% on 2026-12-23. Raise the floor as coverage grows; never lower it.
+# Measured 93.20% on 2026-12-23. Raise the floor as coverage grows; never lower it.
 fail_under = 92
 # Without this, 91.5% would round up and pass.
 precision = 2
