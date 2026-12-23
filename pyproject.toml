@@ -34,6 +34,13 @@ include = ["app*"]
 # The app runs from the source tree, so uv installs only locked dependencies.
 # Building the project itself would pull in a setuptools that uv.lock does not pin.
 package = false
+# Ignore releases less than 7 days old, matching the cooldown in dependabot.yml.
+# This applies when versions are chosen, so an existing lock does not expire.
+# README.md explains how to take an urgent security fix sooner.
+exclude-newer = "7 days"
+# starlette 1.11.2 (released 2026-12-19) fixes CVE-2026-155725, CVE-2026-155940,
+# CVE-2026-156195 and CVE-2026-152758. Remove this after 2026-12-26, then run uv lock.
+exclude-newer-package = { starlette = false }
 
 [tool.ruff]
 line-length = 100

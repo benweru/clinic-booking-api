@@ -213,6 +213,12 @@ python3 scripts/demo_concurrency.py --base-url https://clinic-booking-api-pau2.o
 
 After changing dependencies in `pyproject.toml`, run `uv lock` and commit `uv.lock`. After adding or changing a `uses:` line, run `gh actions-lock` ([extension](https://github.com/github/gh-actions-lock)) and commit `actions.lock`. CI fails if either file is out of date.
 
+`uv lock` ignores releases less than 7 days old (`exclude-newer` in `pyproject.toml`). This also blocks Dependabot security updates to a version that new. To take an urgent fix sooner:
+
+1. Add an exception under `[tool.uv]`, with a comment linking the advisory: `exclude-newer-package = { somepackage = false }`. List companion packages too, such as `psycopg` and `psycopg-binary`.
+2. Run `uv lock --upgrade-package somepackage` and commit `pyproject.toml` and `uv.lock` together.
+3. Once the release is 7 days old, remove the exception, run `uv lock` and commit both files again.
+
 ### Render + Neon Production Setup
 
 1. **Create a Neon PostgreSQL project** and copy both connection strings (using the `postgresql+psycopg://` driver prefix):
