@@ -2,16 +2,16 @@
 
 A concurrency-safe REST API for a 24/7 clinic appointment booking system built with **FastAPI**, **PostgreSQL (Neon)**, **SQLAlchemy**, and **Alembic**.
 
-> **Project Status:** Phase 2 complete (API, Migrations, Seed Data & Tests). Docker setup, CI/CD, and Render deployment follow in Phase 3.  
-> **Live API:** _Pending deployment (Phase 3)_
+> **Project Status:** Phase 3 complete (API, Migrations, Seed Data, Tests, Docker, CI/CD & Deployment Prep).  
+> **Live API:** _Pending deployment — paste Render URL here after deploying_
 
 ---
 
 ## Tech Stack
 
-- **API & Validation:** Python, FastAPI, Pydantic
-- **Database & Migrations:** PostgreSQL (Neon), SQLAlchemy, Alembic
-- **Testing & Quality:** pytest (against PostgreSQL, including concurrency tests), Ruff
+- **API & Validation:** Python 3.12, FastAPI, Pydantic
+- **Database & Migrations:** PostgreSQL 16 (Neon in production), SQLAlchemy, Alembic
+- **Testing & Quality:** pytest (53 tests against PostgreSQL, including concurrency tests), Ruff
 - **Infrastructure & CI/CD:** Docker, Docker Compose, GitHub Actions, Render
 
 ---
@@ -31,7 +31,7 @@ The full architectural specification — including ERD, table constraints, SQL i
 
 ---
 
-## Planned API Endpoints (Phase 2)
+## API Endpoints
 
 | Method | Endpoint | Purpose |
 | --- | --- | --- |
@@ -45,9 +45,129 @@ The full architectural specification — including ERD, table constraints, SQL i
 
 ---
 
-## Local Setup & CI/CD (Phase 3)
+## Local Setup & Running
 
-_Local Docker Compose setup, Alembic migration commands, `pytest` instructions, endpoint `curl` examples, and GitHub Actions → Render deployment notes will be added in Phase 3._
+### Option A: Docker Compose (Recommended)
+
+Starts PostgreSQL 16 (with both `clinic` and `clinic_test` databases initialized automatically) and the FastAPI server (running `alembic upgrade head` on startup):
+
+```bash
+# Build and start PostgreSQL + API and wait for healthchecks
+docker compose up -d --build --wait
+
+# Seed the 5 doctors (24/7 roster), sample patients, and Kenyan public holidays (idempotent)
+docker compose exec api python -m app.db.seed
+
+# Run the full 53-test pytest suite inside Docker against clinic_test
+docker compose --profile test run --rm test
+
+# Tear down and wipe the local database volume when needed
+docker compose down -v
+```
+
+> **Port overrides:** By default, Compose maps PostgreSQL to host port `55432` (avoiding conflicts with any local Postgres on `5432`) and the API to host port `8000`. Override either via environment variables if needed:
+> ```bash
+> POSTGRES_PORT=55433 API_PORT=8001 docker compose up -d --build --wait
+> ```
+
+### Option B: Local Python 3.12 Virtual Environment
+
+```bash
+# 1. Start only the PostgreSQL container (bound to 127.0.0.1:55432) and wait until ready
+docker compose up -d --wait db
+
+# 2. Configure environment variables (defaults match localhost:55432)
+cp .env.example .env
+
+# 3. Create a Python 3.12 venv and install dependencies
+python3.12 -m venv .venv
+source .venv/bin/activate
+pip install -e ".[dev]"
+
+# 4. Run migrations and seed the database
+alembic upgrade head
+python -m app.db.seed
+
+# 5. Start the API locally with auto-reload
+uvicorn app.main:app --reload
+
+# 6. Run tests and linter
+pytest -q
+ruff check .
+```
+
+Interactive OpenAPI docs are available at `http://127.0.0.1:8000/docs`.
+
+---
+
+## Endpoint Examples (`curl`)
+
+The examples below use two deterministic seeded IDs created by `python -m app.db.seed`:
+- **Doctor:** Dr. Brian Kamau (`3007318e-9156-5f48-8588-beee7b872399`, Mon–Fri `08:00–16:00` `Africa/Nairobi`)
+- **Patient:** Grace Njeri (`1cb627d3-0c66-5d0f-a8a4-5820da783abe`)
+
+```bash
+DOCTOR_ID="3007318e-9156-5f48-8588-beee7b872399"
+PATIENT_ID="1cb627d3-0c66-5d0f-a8a4-5820da783abe"
+
+# Compute the next Monday in Africa/Nairobi (guaranteed >= 1 day in the future)
+DATE=$(python3 -c "from datetime import datetime, timedelta; from zoneinfo import ZoneInfo; d = datetime.now(ZoneInfo('Africa/Nairobi')).date(); print((d + timedelta(days=(7 - d.weekday()) or 7)).isoformat())")
+
+# 1. Health check
+curl -s http://127.0.0.1:8000/health
+
+# 2. Check Dr. Brian's available 30-minute slots on that Monday
+curl -s "http://127.0.0.1:8000/doctors/${DOCTOR_ID}/availability?date=${DATE}"
+
+# 3. Book a 10:00 EAT (+03:00) slot and capture the appointment ID
+APPT_ID=$(curl -s -X POST http://127.0.0.1:8000/appointments \
+  -H "Content-Type: application/json" \
+  -d "{\"doctor_id\":\"${DOCTOR_ID}\",\"patient_id\":\"${PATIENT_ID}\",\"start_time\":\"${DATE}T10:00:00+03:00\"}" \
+  | python3 -c "import sys, json; print(json.load(sys.stdin)['id'])")
+echo "Booked appointment: ${APPT_ID}"
+
+# 4. List Grace's upcoming booked appointments
+curl -s "http://127.0.0.1:8000/patients/${PATIENT_ID}/appointments"
+
+# 5. Reschedule the booking to 10:30 EAT (+03:00)
+curl -s -X PATCH "http://127.0.0.1:8000/appointments/${APPT_ID}/reschedule" \
+  -H "Content-Type: application/json" \
+  -d "{\"start_time\":\"${DATE}T10:30:00+03:00\"}"
+
+# 6. Soft-cancel the appointment with a reason
+curl -s -X PATCH "http://127.0.0.1:8000/appointments/${APPT_ID}/cancel" \
+  -H "Content-Type: application/json" \
+  -d '{"reason":"Schedule conflict"}'
+```
+
+---
+
+## CI/CD & Render + Neon Deployment
+
+### GitHub Actions Pipeline (`.github/workflows/ci-cd.yml`)
+
+- **On every Pull Request to `main`:** Spins up a PostgreSQL 16 service container, creates `clinic_test`, runs `ruff check .` and `ruff format --check .`, applies `alembic upgrade head` + `alembic check`, runs `python -m app.db.seed`, and executes the full 53-test `pytest` suite.
+- **On push to `main`:** Runs the full `test` job first; only after `test` passes does the `deploy` job trigger the Render Deploy Hook (`RENDER_DEPLOY_HOOK_URL` with `&ref=${GITHUB_SHA}`) using a non-cancelling concurrency group (`render-deploy-main`).
+
+### Render + Neon Production Setup
+
+1. **Create a Neon PostgreSQL project** and copy both connection strings (using the `postgresql+psycopg://` driver prefix):
+   - `DATABASE_URL` — Neon **pooled** connection string (used by FastAPI workers).
+   - `DIRECT_DATABASE_URL` — Neon **direct (unpooled)** connection string (used by Alembic migrations).
+2. **Create a Render Web Service** connected to this repository:
+   - **Runtime:** Docker (Render builds the final `runtime` stage of `Dockerfile`, which runs as non-root `appuser` and binds uvicorn to `0.0.0.0:$PORT`).
+   - **Health Check Path:** `/health`
+   - **Auto-Deploy:** **Turn OFF** in Render settings so untested commits are never deployed directly; GitHub Actions triggers deploys only after CI passes.
+   - **Environment Variables:** Set `DATABASE_URL`, `DIRECT_DATABASE_URL`, and `CLINIC_TIMEZONE=Africa/Nairobi`.
+   - **Migrations:**
+     - On **Render Free tier** (no Pre-Deploy Command): set **Docker Command** to `sh scripts/start.sh` so migrations run before uvicorn starts.
+     - On **paid Render tiers**: leave the default Dockerfile `CMD` and set **Pre-Deploy Command** to `alembic upgrade head`.
+3. **Wire the GitHub Actions Deploy Hook:** Copy the Render service's **Deploy Hook URL** and save it as the `RENDER_DEPLOY_HOOK_URL` repository secret in GitHub.
+4. **Seed Neon once:** After the first deploy finishes running migrations, seed Neon from your local machine (Render Free tier has no SSH or dashboard shell):
+   ```bash
+   DATABASE_URL="<neon-pooled-url>" DIRECT_DATABASE_URL="<neon-direct-url>" python -m app.db.seed
+   ```
+   (Safe to re-run — seeding is idempotent and preserves any customized doctor working hours.)
 
 ---
 
@@ -61,5 +181,9 @@ Detailed, phase-by-phase engineering notes (research insights, pitfalls caught d
 - Aligned API and database validation rules early (1-hour notice in availability, non-whitespace cancellation reason `CHECK` via `~ '\S'`, and half-open Nairobi midnight range queries).
 
 **Phase 2 highlights:**
-- Delivered all 6 REST endpoints, zero-drift Alembic migration (`alembic check` clean), idempotent 5-doctor 24/7 + Kenyan holiday seeder, and 51 PostgreSQL-backed tests (including 5 multi-threaded concurrency tests passing 10x in a row).
+- Delivered all 6 REST endpoints, zero-drift Alembic migration (`alembic check` clean), idempotent 5-doctor 24/7 + Kenyan holiday seeder, and 53 PostgreSQL-backed tests (including 5 multi-threaded concurrency tests passing 10x in a row).
 - Replaced Pydantic's permissive default datetime coercion with strict ISO-8601 timezone-aware parsing (`StrictAwareDatetime`) and adopted FastAPI `Annotated` dependencies for clean Ruff compliance.
+
+**Phase 3 highlights:**
+- Built a multi-stage, non-root `Dockerfile` (`base` → `dev` → `runtime` as final stage for Render), Docker Compose stack with host port `55432` and a dedicated `test` profile running all 53 tests against `clinic_test`, and a gated GitHub Actions CI/CD workflow (`test` → `deploy` via Render deploy hook).
+- Avoided subtle container and CI pitfalls: keeping `README.md` in Docker build context for `pyproject.toml`, disabling pytest cache writes (`-p no:cacheprovider`) for non-root `appuser`, creating `clinic_test` via Python `psycopg` without extra apt installs in CI, and separating default runtime `CMD` from `scripts/start.sh` for Render Free vs paid Pre-Deploy workflows.
