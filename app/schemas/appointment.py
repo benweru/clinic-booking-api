@@ -22,6 +22,8 @@ class CancelAppointmentRequest(BaseModel):
         trimmed = value.strip()
         if not trimmed:
             raise ValueError("Cancellation reason must not be empty or whitespace")
+        if len(trimmed) > 500:
+            raise ValueError("reason must be at most 500 characters")
         return trimmed
 
 

@@ -30,7 +30,6 @@ jobs:
       DATABASE_URL: postgresql+psycopg://postgres:postgres@localhost:5432/clinic
       DIRECT_DATABASE_URL: postgresql+psycopg://postgres:postgres@localhost:5432/clinic
       TEST_DATABASE_URL: postgresql+psycopg://postgres:postgres@localhost:5432/clinic_test
-      CLINIC_TIMEZONE: Africa/Nairobi
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4

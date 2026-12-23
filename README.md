@@ -11,7 +11,7 @@ A concurrency-safe REST API for a 24/7 clinic appointment booking system built w
 
 - **API & Validation:** Python 3.12, FastAPI, Pydantic
 - **Database & Migrations:** PostgreSQL 16 (Neon in production), SQLAlchemy, Alembic
-- **Testing & Quality:** pytest (109 PostgreSQL-backed tests, including multi-threaded concurrency, idempotency, and `EXPLAIN` index tests), Ruff
+- **Testing & Quality:** pytest (120 PostgreSQL-backed tests, including multi-threaded concurrency, idempotency, and `EXPLAIN` index tests), Ruff
 - **Observability:** Pure ASGI `X-Request-ID` propagation, single-line structured JSON request logging, `/health` liveness + `/health/ready` DB readiness probe
 - **Infrastructure & CI/CD:** Docker, Docker Compose, GitHub Actions, Render
 
@@ -56,6 +56,7 @@ I intentionally modeled appointments as fixed 30-minute slots backed by B-tree p
 | `GET` | `/patients/{id}/appointments/history` | Full patient appointment history (keyset cursor pagination, optional `?status=booked\|cancelled`) |
 | `GET` | `/clinic/holidays?year=YYYY` | List Kenyan public holidays for a year (defaults to current Nairobi year) |
 | `POST` | `/appointments` | Book a 30-minute slot (supports optional `Idempotency-Key` header for safe retries) |
+| `GET` | `/appointments/{id}` | Fetch a single appointment by ID (`booked`, `cancelled`, or past) |
 | `PATCH` | `/appointments/{id}/cancel` | Soft-cancel a booking with a required reason |
 | `PATCH` | `/appointments/{id}/reschedule` | Atomically move an active booking to a new slot/doctor |
 
@@ -216,7 +217,7 @@ python3 scripts/demo_concurrency.py --base-url https://clinic-booking-api-pau2.o
    - **Runtime:** Docker (Render builds the final `runtime` stage of `Dockerfile`, which runs as non-root `appuser` and binds uvicorn to `0.0.0.0:$PORT`).
    - **Health Check Path:** `/health`
    - **Auto-Deploy:** **Turn OFF** in Render settings so untested commits are never deployed directly; GitHub Actions triggers deploys only after CI passes.
-   - **Environment Variables:** Set `DATABASE_URL`, `DIRECT_DATABASE_URL`, and `CLINIC_TIMEZONE=Africa/Nairobi`.
+   - **Environment Variables:** Set `DATABASE_URL` and `DIRECT_DATABASE_URL`.
    - **Migrations:**
      - On **Render Free tier** (no Pre-Deploy Command): set **Docker Command** to `sh scripts/start.sh` so migrations run before uvicorn starts.
      - On **paid Render tiers**: leave the default Dockerfile `CMD` and set **Pre-Deploy Command** to `alembic upgrade head`.
