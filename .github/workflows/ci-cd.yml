@@ -6,15 +6,22 @@ on:
   push:
     branches: [main]
 
+# A new push to a PR cancels its older run. Each push to main gets its own group,
+# so main runs are never cancelled or queued behind each other.
+concurrency:
+  group: ci-cd-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
     services:
       postgres:
-        image: postgres:16-alpine
+        image: postgres:16-alpine@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93
         env:
           POSTGRES_USER: postgres
           POSTGRES_PASSWORD: postgres
@@ -32,47 +39,90 @@ jobs:
       TEST_DATABASE_URL: postgresql+psycopg://postgres:postgres@localhost:5432/clinic_test
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Set up Python 3.12
-        uses: actions/setup-python@v5
+        uses: actions/checkout@v7.0.1
         with:
-          python-version: "3.12"
-          cache: "pip"
-          cache-dependency-path: pyproject.toml
+          persist-credentials: false
 
-      - name: Install dependencies
-        run: |
-          pip install --upgrade pip
-          pip install -e ".[dev]"
+      - name: Set up uv and Python 3.12
+        uses: astral-sh/setup-uv@v10.4.2
+        with:
+          version: "0.13.15"
+          # SHA-256 of uv-x86_64-unknown-linux-gnu.tar.gz from the uv 0.13.15 release.
+          checksum: 0bfe1e1319fcf977189b2cae1e39de6525f9412714a580b5c6d209d03e7dceab
+          python-version: "3.12"
+
+      - name: Install locked dependencies
+        run: uv sync --locked --extra dev
 
       - name: Create test database
         run: |
-          python -c "import os, psycopg; conn = psycopg.connect(os.environ['DATABASE_URL'].replace('postgresql+psycopg://', 'postgresql://', 1), autocommit=True); conn.execute('CREATE DATABASE clinic_test'); conn.close()"
+          uv run --no-sync python -c "import os, psycopg; conn = psycopg.connect(os.environ['DATABASE_URL'].replace('postgresql+psycopg://', 'postgresql://', 1), autocommit=True); conn.execute('CREATE DATABASE clinic_test'); conn.close()"
 
       - name: Lint and format check
         run: |
-          ruff check .
-          ruff format --check .
+          uv run --no-sync ruff check .
+          uv run --no-sync ruff format --check .
 
       - name: Run migrations and check schema drift
         run: |
-          alembic upgrade head
-          alembic check
+          uv run --no-sync alembic upgrade head
+          uv run --no-sync alembic check
 
       - name: Seed database
-        run: python -m app.db.seed
+        run: uv run --no-sync python -m app.db.seed
 
       - name: Run tests
-        run: pytest -q
+        run: uv run --no-sync pytest -q
+
+  workflow-lint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      ACTIONLINT_IMAGE: rhysd/actionlint:1.7.12@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667
+      ZIZMOR_IMAGE: ghcr.io/zizmorcore/zizmor:1.33.1@sha256:ecd3ffe6158de1322e05a044ed43749bee12b1dccb7e1a7859bc6ac4b2a1c516
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Verify the actions lockfile
+        uses: github/gh-actions-lock@verify/v0.5.1
+
+      - name: Run actionlint
+        run: docker run --rm -v "${PWD}:/repo:ro" -w /repo "${ACTIONLINT_IMAGE}" -color
+
+      - name: Run zizmor
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: docker run --rm -e GH_TOKEN -v "${PWD}:/repo:ro" -w /repo "${ZIZMOR_IMAGE}" --color=always .
+
+  # The one check that gates merges and deploys. Every CI job must be listed in
+  # needs. Skipped and cancelled jobs count as failures.
+  ci-ok:
+    if: always()
+    needs:
+      - test
+      - workflow-lint
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Require every CI job to have succeeded
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          jq -r 'to_entries[] | "\(.key): \(.value.result)"' <<< "${NEEDS}"
+          jq -e 'length > 0 and all(.[]; .result == "success")' <<< "${NEEDS}"
 
   deploy:
-    needs: test
+    needs: ci-ok
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     concurrency:
       group: render-deploy-main
       cancel-in-progress: false
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
     steps:
       - name: Trigger Render deploy
         env:
