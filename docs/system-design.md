@@ -1,6 +1,6 @@
 # System Design & Engineering Notes — `clinic-booking-api`
 
-> **Status:** Phase 1 (System Design) — application code, migrations, and CI/CD follow in Phases 2–3.  
+> **Status:** Phase 2 complete (API, Migrations, Seed Data & Tests) — Docker, CI/CD, and Render deployment follow in Phase 3.  
 > **Project overview:** See [README.md](../README.md).
 
 ## Table of Contents
@@ -346,4 +346,24 @@ This section is a living engineering log updated at the end of each phase to cap
 - **In-place transactional rescheduling with `SELECT ... FOR UPDATE`:** Serializes concurrent edits to the same booking and ensures any validation error or destination-slot conflict rolls back atomically without losing the original appointment.
 - **Day-1 vs YAGNI growth split:** Building zero-cost high-leverage foundations in Phase 2 (partial unique indexes, capped pagination, data-driven doctors, Neon pooled/direct URLs) while deferring premature complexity (keyset cursors, GiST exclusion constraints) until scale or requirements demand it.
 
-<!-- Phases 2 and 3 will append matching subsections here -->
+### Phase 2: API, Migrations, Seed Data & Tests
+
+#### Implementation Highlights
+- **Zero-drift schema & migration:** Explicitly named every foreign key, unique constraint, check constraint, and index in both SQLAlchemy 2.x ORM models (`app/models/`) and `alembic/versions/0001_initial.py`, verified with `alembic upgrade head`, `alembic downgrade base`, `alembic upgrade head`, and `alembic check` (`No new upgrade operations detected.`).
+- **Strict timezone & boundary validation:** Implemented `StrictAwareDatetime` (rejecting naive datetimes, numeric Unix timestamps, and overflow dates/datetimes with `422`), `SafeClinicDate` (guarding `date.max` overflow), and `NairobiDatetime` (serializing all response timestamps in `+03:00`).
+- **Database-enforced concurrency & 24/7 coverage guard:** Implemented `book_appointment` without pre-check `SELECT`s so PostgreSQL partial unique indexes (`uq_doctor_slot_booked`, `uq_patient_slot_booked`) resolve races atomically, `cancel_appointment` and `reschedule_appointment` with `SELECT ... FOR UPDATE` and targeted `SQLSTATE 23505` / `40P01` conflict mapping, and advisory-locked (`pg_advisory_xact_lock`) schedule mutation guards (`add_time_off`, `set_schedule_override`, `replace_working_hours`).
+- **Idempotent 24/7 seed & PostgreSQL test suite:** Built deterministic UUID seeding (`python -m app.db.seed`) covering all 336 weekly 30-minute slots across 5 doctors plus Kenyan public holidays (`holidays.KE`), alongside 51 tests including 5 multi-threaded concurrency tests executed 10x back-to-back against real PostgreSQL.
+
+#### Pitfalls Caught & Resolved During Build
+- **FastAPI `Depends`/`Query` linting (`B008`):** Ruff flagged `Depends(...)` and `Query(...)` in function parameter defaults; switching route signatures to modern `Annotated[..., Depends(...)]` / `Annotated[..., Query(...)]` resolved all warnings cleanly without suppressing lint rules.
+- **Pydantic numeric timestamp coercion:** Pydantic v2's default `datetime` parser accepts integers/floats and numeric strings as Unix timestamps; adding a strict `BeforeValidator` using `datetime.fromisoformat()` guarantees only ISO-8601 strings with explicit timezone offsets are accepted.
+- **PgBouncer / Neon & Alembic URL safety:** Passing `connect_args={"prepare_threshold": None}` in SQLAlchemy/psycopg3 and supplying the migration URL directly to `create_engine()` in `alembic/env.py` avoids prepared-statement issues behind PgBouncer and `%`-interpolation bugs with special characters in database passwords.
+- **Pytest test-package imports:** Adding `pythonpath = ["."]` to `[tool.pytest.ini_options]` kept `tests/conftest.py` helper imports clean without polluting `tests/` with `__init__.py`.
+- **Stage 4 Code Review catches:**
+  - **Live DB name verification in test harness:** Added `SELECT current_database()` checks before Alembic upgrades and `TRUNCATE` in `tests/conftest.py` so URL-path spoofing or connection-pooler remapping can never wipe a non-`_test` database.
+  - **Non-destructive reseeding:** Updated `app/db/seed.py` to preserve existing `WorkingHours` for already-seeded doctors so rerunning the seeder on a live DB with custom shifts or approved leave cannot violate the 24/7 coverage invariant.
+  - **In-transaction `db.flush()` + `db.refresh()` & full rollback guards:** Moved `db.refresh()` before `db.commit()` across all write services (leveraging `expire_on_commit=False`) so concurrent post-commit mutations cannot leak into responses, wrapped every write service in rollback guards, broadened `reschedule_appointment` deadlock (`40P01`) mapping across the entire transaction, and guarded `_dates_in_range` against `date.max` overflow (`422`).
+  - **Sub-microsecond ISO-8601 truncation:** Rejected timestamps with `> 6` fractional second digits (`r"[.,]\d{7,}"`) before `datetime.fromisoformat()` so values like `10:00:00.0000001+03:00` return `422` instead of silently truncating to `.000000`.
+  - **True HTTP & post-lock concurrency tests:** Upgraded `test_simultaneous_booking_one_201_one_409` to run concurrent HTTP `POST /appointments` requests synchronized in `before_flush`, and synchronized `test_reschedule_swap_never_500` after `SELECT ... FOR UPDATE` row locks so PostgreSQL's lock/deadlock path is deterministically exercised.
+
+<!-- Phase 3 will append a matching subsection here -->

@@ -1,0 +1,52 @@
+from uuid import UUID
+
+from pydantic import BaseModel, ConfigDict, field_validator
+
+from app.schemas.common import NairobiDatetime, StrictAwareDatetime
+
+
+class BookAppointmentRequest(BaseModel):
+    doctor_id: UUID
+    patient_id: UUID
+    start_time: StrictAwareDatetime
+
+
+class CancelAppointmentRequest(BaseModel):
+    reason: str
+
+    @field_validator("reason")
+    @classmethod
+    def _validate_reason(cls, value: str) -> str:
+        if "\x00" in value:
+            raise ValueError("Cancellation reason must not contain NUL characters")
+        trimmed = value.strip()
+        if not trimmed:
+            raise ValueError("Cancellation reason must not be empty or whitespace")
+        return trimmed
+
+
+class RescheduleAppointmentRequest(BaseModel):
+    start_time: StrictAwareDatetime
+    doctor_id: UUID | None = None
+
+
+class AppointmentResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    doctor_id: UUID
+    patient_id: UUID
+    start_time: NairobiDatetime
+    end_time: NairobiDatetime
+    status: str
+    cancellation_reason: str | None
+    cancelled_at: NairobiDatetime | None
+    created_at: NairobiDatetime
+    updated_at: NairobiDatetime
+
+
+class PaginatedAppointmentsResponse(BaseModel):
+    items: list[AppointmentResponse]
+    total: int
+    limit: int
+    offset: int
