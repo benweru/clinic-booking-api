@@ -126,30 +126,78 @@ jobs:
           jq -r 'to_entries[] | "\(.key): \(.value.result)"' <<< "${NEEDS}"
           jq -e 'length > 0 and all(.[]; .result == "success")' <<< "${NEEDS}"
 
+  # Deploys the exact image the image job published. The lock is held until the production tag
+  # has moved, so the next deploy always sees the right image to roll back to. That is why the
+  # tag is moved here, in the only job that needs both, and not in a job of its own.
   deploy:
-    needs: ci-ok
+    needs: [ci-ok, image]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     concurrency:
       group: render-deploy-main
       cancel-in-progress: false
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    # Must cover the step timeouts below, which must cover a full wait plus a full rollback.
+    timeout-minutes: 80
+    environment:
+      name: production
+      url: https://clinic-booking-api-pau2.onrender.com
+    permissions:
+      contents: read
+      attestations: read
+      packages: write
+    env:
+      IMAGE: ${{ needs.image.outputs.image }}
     steps:
-      - name: Trigger Render deploy
+      - name: Checkout repository
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check that this is still the latest commit
+        id: check
         env:
-          GITHUB_TOKEN: ${{ github.token }}
-          RENDER_DEPLOY_HOOK_URL: ${{ secrets.RENDER_DEPLOY_HOOK_URL }}
+          GH_TOKEN: ${{ github.token }}
         run: |
-          if [ -z "${RENDER_DEPLOY_HOOK_URL}" ]; then
-            echo "::error::RENDER_DEPLOY_HOOK_URL secret is not set"
+          latest=$(ci/is-latest-main.sh)
+          echo "latest=$latest" >>"$GITHUB_OUTPUT"
+
+      - name: Require a published image digest
+        if: steps.check.outputs.latest == 'true'
+        run: |
+          if [ -z "${IMAGE}" ]; then
+            echo "::error::The image job published no image, so there is nothing to deploy."
             exit 1
           fi
-          LATEST_MAIN_SHA=$(curl -fsSL \
-            -H "Authorization: Bearer ${GITHUB_TOKEN}" \
-            -H "Accept: application/vnd.github.sha" \
-            "https://api.github.com/repos/${GITHUB_REPOSITORY}/commits/main")
-          if [ "${LATEST_MAIN_SHA}" != "${GITHUB_SHA}" ]; then
-            echo "::notice::Skipping Render deploy: ${GITHUB_SHA} is superseded by ${LATEST_MAIN_SHA} on main"
-            exit 0
-          fi
-          curl --fail --silent --show-error -X POST "${RENDER_DEPLOY_HOOK_URL}&ref=${GITHUB_SHA}"
+
+      - name: Log in to GHCR
+        if: steps.check.outputs.latest == 'true'
+        env:
+          GHCR_TOKEN: ${{ github.token }}
+        run: docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin <<<"$GHCR_TOKEN"
+
+      - name: Verify who built this image and from which commit
+        if: steps.check.outputs.latest == 'true'
+        timeout-minutes: 5
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ci/verify-attestation.sh "$IMAGE" "$GITHUB_SHA"
+
+      - name: Record what a rollback would need
+        if: steps.check.outputs.latest == 'true'
+        timeout-minutes: 10
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -u -m ci.release_plan "$IMAGE" "$GITHUB_SHA" "$RUNNER_TEMP/plan.json"
+
+      - name: Deploy, verify and smoke test
+        if: steps.check.outputs.latest == 'true'
+        timeout-minutes: 55
+        env:
+          RENDER_DEPLOY_HOOK_URL: ${{ secrets.RENDER_DEPLOY_HOOK_URL }}
+          PRODUCTION_URL: https://clinic-booking-api-pau2.onrender.com
+        run: python3 -u -m ci.deploy "$RUNNER_TEMP/plan.json"
+
+      - name: Mark this image as the one to roll back to
+        if: steps.check.outputs.latest == 'true'
+        timeout-minutes: 5
+        run: ci/production-tag.sh move "$IMAGE"
