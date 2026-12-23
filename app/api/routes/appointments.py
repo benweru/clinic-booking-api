@@ -13,8 +13,8 @@ from app.schemas.appointment import (
     CancelAppointmentRequest,
     RescheduleAppointmentRequest,
 )
-from app.schemas.common import validate_idempotency_key
-from app.schemas.errors import ErrorResponse, UnprocessableResponse
+from app.schemas.common import documented_text, validate_idempotency_key
+from app.schemas.errors import CONFLICT, MALFORMED_BODY, NOT_FOUND, RULE_VIOLATION
 from app.services.booking import (
     book_appointment,
     cancel_appointment,
@@ -32,17 +32,7 @@ CurrentTime = Annotated[datetime, Depends(get_now)]
     "",
     response_model=AppointmentResponse,
     status_code=status.HTTP_201_CREATED,
-    responses={
-        404: {"model": ErrorResponse, "description": "Doctor or patient not found"},
-        409: {
-            "model": ErrorResponse,
-            "description": "Slot already booked or Idempotency-Key payload mismatch",
-        },
-        422: {
-            "model": UnprocessableResponse,
-            "description": "Validation or scheduling rule violation",
-        },
-    },
+    responses={**MALFORMED_BODY, **NOT_FOUND, **CONFLICT, **RULE_VIOLATION},
 )
 def create_appointment(
     payload: BookAppointmentRequest,
@@ -53,6 +43,7 @@ def create_appointment(
         Header(
             alias="Idempotency-Key",
             description="Optional idempotency key for safe retries (max 255 chars)",
+            json_schema_extra=documented_text(max_length=255),
         ),
     ] = None,
 ) -> AppointmentResponse | JSONResponse:
@@ -85,10 +76,7 @@ def create_appointment(
 @router.get(
     "/{appointment_id}",
     response_model=AppointmentResponse,
-    responses={
-        404: {"model": ErrorResponse, "description": "Appointment not found"},
-        422: {"model": UnprocessableResponse, "description": "Invalid appointment ID"},
-    },
+    responses={**NOT_FOUND, **RULE_VIOLATION},
 )
 def get_appointment_endpoint(
     appointment_id: UUID,
@@ -101,14 +89,7 @@ def get_appointment_endpoint(
 @router.patch(
     "/{appointment_id}/cancel",
     response_model=AppointmentResponse,
-    responses={
-        404: {"model": ErrorResponse, "description": "Appointment not found"},
-        409: {
-            "model": ErrorResponse,
-            "description": "Appointment already cancelled or already started/passed",
-        },
-        422: {"model": UnprocessableResponse, "description": "Validation error"},
-    },
+    responses={**MALFORMED_BODY, **NOT_FOUND, **CONFLICT, **RULE_VIOLATION},
 )
 def cancel_appointment_endpoint(
     appointment_id: UUID,
@@ -128,17 +109,7 @@ def cancel_appointment_endpoint(
 @router.patch(
     "/{appointment_id}/reschedule",
     response_model=AppointmentResponse,
-    responses={
-        404: {"model": ErrorResponse, "description": "Appointment or target doctor not found"},
-        409: {
-            "model": ErrorResponse,
-            "description": "Appointment cancelled/past or target slot conflict",
-        },
-        422: {
-            "model": UnprocessableResponse,
-            "description": "Validation or scheduling rule violation",
-        },
-    },
+    responses={**MALFORMED_BODY, **NOT_FOUND, **CONFLICT, **RULE_VIOLATION},
 )
 def reschedule_appointment_endpoint(
     appointment_id: UUID,

@@ -1,9 +1,14 @@
 from datetime import timedelta
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from app.schemas.common import NairobiDatetime, StrictAwareDatetime
+from app.schemas.common import (
+    NairobiDatetime,
+    StrictAwareDatetime,
+    documented_text,
+    require_storable_text,
+)
 
 WEEKDAY_NAMES = (
     "Monday",
@@ -41,13 +46,12 @@ class DoctorResponse(BaseModel):
 class DoctorTimeOffRequest(BaseModel):
     start_time: StrictAwareDatetime
     end_time: StrictAwareDatetime
-    reason: str
+    reason: str = Field(json_schema_extra=documented_text(max_length=500))
 
     @field_validator("reason")
     @classmethod
     def _validate_reason(cls, value: str) -> str:
-        if "\x00" in value:
-            raise ValueError("Time-off reason must not contain NUL characters")
+        require_storable_text(value, "Time-off reason")
         trimmed = value.strip()
         if not trimmed:
             raise ValueError("Time-off reason must not be empty or whitespace")
