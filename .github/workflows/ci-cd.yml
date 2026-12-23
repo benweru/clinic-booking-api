@@ -16,7 +16,7 @@ permissions:
   contents: read
 
 jobs:
-  test:
+  checks:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     services:
@@ -38,7 +38,6 @@ jobs:
       UV_PYTHON_PREFERENCE: only-managed
       DATABASE_URL: postgresql+psycopg://postgres:postgres@localhost:5432/clinic
       DIRECT_DATABASE_URL: postgresql+psycopg://postgres:postgres@localhost:5432/clinic
-      TEST_DATABASE_URL: postgresql+psycopg://postgres:postgres@localhost:5432/clinic_test
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7.0.1
@@ -57,10 +56,6 @@ jobs:
       - name: Install locked dependencies
         run: uv sync --locked --extra dev
 
-      - name: Create test database
-        run: |
-          uv run --no-sync python -c "import os, psycopg; conn = psycopg.connect(os.environ['DATABASE_URL'].replace('postgresql+psycopg://', 'postgresql://', 1), autocommit=True); conn.execute('CREATE DATABASE clinic_test'); conn.close()"
-
       - name: Lint and format check
         run: |
           uv run --no-sync ruff check .
@@ -74,8 +69,9 @@ jobs:
       - name: Seed database
         run: uv run --no-sync python -m app.db.seed
 
-      - name: Run tests
-        run: uv run --no-sync pytest -q
+  # Types, tests with a coverage floor, migration safety and dependency review.
+  quality:
+    uses: $/.github/workflows/quality.yml
 
   workflow-lint:
     runs-on: ubuntu-24.04
@@ -105,7 +101,8 @@ jobs:
   ci-ok:
     if: always()
     needs:
-      - test
+      - checks
+      - quality
       - workflow-lint
     runs-on: ubuntu-24.04
     timeout-minutes: 5

@@ -11,7 +11,7 @@ A concurrency-safe REST API for a 24/7 clinic appointment booking system built w
 
 - **API & Validation:** Python 3.12, FastAPI, Pydantic
 - **Database & Migrations:** PostgreSQL 16 (Neon in production), SQLAlchemy, Alembic
-- **Testing & Quality:** pytest (120 PostgreSQL-backed tests, including multi-threaded concurrency, idempotency, and `EXPLAIN` index tests), Ruff
+- **Testing & Quality:** pytest (142 PostgreSQL-backed tests, including multi-threaded concurrency, idempotency, and `EXPLAIN` index tests), branch coverage, strict mypy, Ruff, Squawk
 - **Observability:** Pure ASGI `X-Request-ID` propagation, single-line structured JSON request logging, `/health` liveness + `/health/ready` DB readiness probe
 - **Infrastructure & CI/CD:** Docker, Docker Compose, GitHub Actions, Render
 
@@ -206,7 +206,8 @@ python3 scripts/demo_concurrency.py --base-url https://clinic-booking-api-pau2.o
 ### GitHub Actions Pipeline (`.github/workflows/ci-cd.yml`)
 
 - **On every Pull Request to `main` and push to `main`:**
-  - `test` spins up a PostgreSQL 16 service container, installs the versions pinned in `uv.lock` (`uv sync --locked --extra dev`), creates `clinic_test`, runs `ruff check .` and `ruff format --check .`, applies `alembic upgrade head` + `alembic check`, runs `python -m app.db.seed`, and executes the full `pytest` suite.
+  - `checks` spins up a PostgreSQL 16 service container, installs the versions pinned in `uv.lock` (`uv sync --locked --extra dev`), runs `ruff check .` and `ruff format --check .`, applies `alembic upgrade head` + `alembic check`, and runs `python -m app.db.seed`.
+  - `quality` (`quality.yml`) runs strict `mypy`, the full `pytest` suite with a branch coverage floor, and two gates for new migrations: a Squawk lint of their SQL, and an upgrade of a seeded database that must keep every row. It also reviews new dependencies for high-severity vulnerabilities, which GitHub supports only on public repositories; until then that job passes with a notice.
   - `workflow-lint` runs `actionlint` and `zizmor`, and verifies `.github/workflows/actions.lock`, which pins every action to a commit.
   - `ci-ok` passes only if every job above succeeded. A skipped or cancelled job counts as a failure.
 - **On push to `main`:** Only after `ci-ok` passes does the `deploy` job trigger the Render Deploy Hook (`RENDER_DEPLOY_HOOK_URL` with `&ref=${GITHUB_SHA}`) using a non-cancelling concurrency group (`render-deploy-main`).
@@ -218,6 +219,13 @@ After changing dependencies in `pyproject.toml`, run `uv lock` and commit `uv.lo
 1. Add an exception under `[tool.uv]`, with a comment linking the advisory: `exclude-newer-package = { somepackage = false }`. List companion packages too, such as `psycopg` and `psycopg-binary`.
 2. Run `uv lock --upgrade-package somepackage` and commit `pyproject.toml` and `uv.lock` together.
 3. Once the release is 7 days old, remove the exception, run `uv lock` and commit both files again.
+
+To run the migration gates locally before opening a PR (the second one recreates `clinic_upgrade_test`):
+
+```bash
+python -m scripts.migration_gate lint --base origin/main
+python -m scripts.migration_gate upgrade-test --base origin/main
+```
 
 ### Render + Neon Production Setup
 
