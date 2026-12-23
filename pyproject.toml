@@ -27,6 +27,8 @@ dev = [
     "ruff>=0.6",
     "mypy>=2.0",
     "pytest-cov>=6.0",
+    # Exact pin: a new Squawk release can add rules that fail unrelated pull requests.
+    "squawk-cli==2.75.0",
 ]
 
 [tool.setuptools.packages.find]
@@ -62,7 +64,7 @@ testpaths = ["tests"]
 pythonpath = ["."]
 
 [tool.mypy]
-files = ["app"]
+files = ["app", "scripts/migration_gate.py"]
 python_version = "3.12"
 strict = true
 warn_unreachable = true

@@ -1,0 +1,12 @@
+# Read by scripts/migration_gate.py. Production is PostgreSQL 16 on Neon.
+pg_version = "16.0"
+
+# Alembic's offline SQL already contains the BEGIN and COMMIT statements that production runs,
+# including the COMMIT before an autocommit_block(), so Squawk must not assume a transaction.
+assume_in_transaction = false
+
+excluded_rules = [
+    # alembic/env.py sets lock_timeout on every online migration transaction, which offline SQL
+    # cannot show. tests/test_migration_lock_timeout.py proves that it works.
+    "require-timeout-settings",
+]
