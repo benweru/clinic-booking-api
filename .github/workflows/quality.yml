@@ -1,0 +1,130 @@
+name: Quality
+
+# Called by ci-cd.yml, whose event supplies the github context used below.
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+# Keep these in step with the checks job in ci-cd.yml.
+env:
+  # Never fall back to the runner's own, older Python.
+  UV_PYTHON_PREFERENCE: only-managed
+  UV_VERSION: "0.13.15"
+  # SHA-256 of uv-x86_64-unknown-linux-gnu.tar.gz from the uv 0.13.15 release.
+  UV_SHA256: 0bfe1e1319fcf977189b2cae1e39de6525f9412714a580b5c6d209d03e7dceab
+  # Same patch release as the Dockerfile's base image.
+  PYTHON_VERSION: "3.12.16"
+
+jobs:
+  types:
+    name: Types
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+          checksum: ${{ env.UV_SHA256 }}
+          python-version: ${{ env.PYTHON_VERSION }}
+      - run: uv sync --locked --extra dev
+      - run: uv run --no-sync mypy
+
+  coverage:
+    name: Tests and coverage
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:16-alpine@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: clinic_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U postgres -d clinic_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      DATABASE_URL: postgresql+psycopg://postgres:postgres@localhost:5432/clinic_test
+      DIRECT_DATABASE_URL: postgresql+psycopg://postgres:postgres@localhost:5432/clinic_test
+      TEST_DATABASE_URL: postgresql+psycopg://postgres:postgres@localhost:5432/clinic_test
+      CLINIC_TIMEZONE: Africa/Nairobi
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+          checksum: ${{ env.UV_SHA256 }}
+          python-version: ${{ env.PYTHON_VERSION }}
+      - run: uv sync --locked --extra dev
+      - name: Run tests and enforce the coverage floor
+        run: uv run --no-sync pytest -q --cov
+
+  migrations:
+    name: Migration safety
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    services:
+      postgres:
+        image: postgres:16-alpine@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      # A pull request is checked out as its merge commit, whose first parent is the base branch.
+      MIGRATION_BASE: ${{ github.event_name == 'push' && github.event.before || 'HEAD^1' }}
+      UPGRADE_TEST_DATABASE_URL: postgresql+psycopg://postgres:postgres@localhost:5432/clinic_upgrade_test
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0 # The gates read the base revision's files from git.
+      - uses: astral-sh/setup-uv@v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+          checksum: ${{ env.UV_SHA256 }}
+          python-version: ${{ env.PYTHON_VERSION }}
+      - run: uv sync --locked --extra dev
+      - name: Lint new migrations with Squawk
+        run: uv run --no-sync python -m scripts.migration_gate lint
+      - name: Upgrade a seeded database from the base revision
+        if: ${{ !cancelled() }}
+        run: uv run --no-sync python -m scripts.migration_gate upgrade-test
+
+  # The conditions are on the steps because ci-ok treats a skipped job as a failure. Dependency
+  # review needs a public repository (or a paid licence) and a pull request to compare.
+  dependency-review:
+    name: Dependency review
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Explain why the review is not running
+        if: ${{ github.event_name != 'pull_request' || github.event.repository.private }}
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          IS_PRIVATE: ${{ github.event.repository.private }}
+        run: |
+          echo "::notice title=Dependency review not enforced::It runs only for pull requests on a public repository (event: ${EVENT_NAME}, private: ${IS_PRIVATE})."
+      - name: Fail on new high-severity vulnerabilities
+        if: ${{ github.event_name == 'pull_request' && !github.event.repository.private }}
+        uses: actions/dependency-review-action@v5.0.1
+        with:
+          fail-on-severity: high
+          fail-on-scopes: runtime, development, unknown
