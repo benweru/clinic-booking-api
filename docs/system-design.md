@@ -1,12 +1,12 @@
 # System Design & Engineering Notes — `clinic-booking-api`
 
-> **Status:** Phase 2 complete (API, Migrations, Seed Data & Tests) — Docker, CI/CD, and Render deployment follow in Phase 3.  
+> **Status:** Phase 3 complete (API, Migrations, Seed Data, Tests, Docker, CI/CD & Deployment Prep).  
 > **Project overview:** See [README.md](../README.md).
 
 ## Table of Contents
 
 - [1. Overview](#1-overview)
-  - [1.1 Planned Capabilities](#11-planned-capabilities)
+  - [1.1 Implemented Capabilities](#11-implemented-capabilities)
   - [1.2 Request Flow](#12-request-flow)
 - [2. Data Models](#2-data-models)
 - [3. Key Design Decisions and Trade-offs](#3-key-design-decisions-and-trade-offs)
@@ -26,9 +26,9 @@
 
 `clinic-booking-api` is a backend service for scheduling clinic appointments across **5 doctors** (extensible to any number) using fixed **30-minute appointment slots** in `Africa/Nairobi` (UTC+3). The clinic operates **24/7, including all public holidays**, with an invariant that **at least one doctor is always on shift** for every 30-minute slot of every day.
 
-### 1.1 Planned Capabilities
+### 1.1 Implemented Capabilities
 
-All endpoints below are planned for Phase 2 (no application code exists yet):
+The API implements the following core capabilities:
 
 1. **Check doctor availability** — return open 30-minute slots for a given doctor and date, subtracting booked appointments, doctor time off, and slots within the 1-hour minimum notice window.
 2. **Book an appointment** — reserve a 30-minute slot for a patient with a doctor, enforcing working hours/overrides, slot alignment, notice period, and concurrency safety.
@@ -352,7 +352,7 @@ This section is a living engineering log updated at the end of each phase to cap
 - **Zero-drift schema & migration:** Explicitly named every foreign key, unique constraint, check constraint, and index in both SQLAlchemy 2.x ORM models (`app/models/`) and `alembic/versions/0001_initial.py`, verified with `alembic upgrade head`, `alembic downgrade base`, `alembic upgrade head`, and `alembic check` (`No new upgrade operations detected.`).
 - **Strict timezone & boundary validation:** Implemented `StrictAwareDatetime` (rejecting naive datetimes, numeric Unix timestamps, and overflow dates/datetimes with `422`), `SafeClinicDate` (guarding `date.max` overflow), and `NairobiDatetime` (serializing all response timestamps in `+03:00`).
 - **Database-enforced concurrency & 24/7 coverage guard:** Implemented `book_appointment` without pre-check `SELECT`s so PostgreSQL partial unique indexes (`uq_doctor_slot_booked`, `uq_patient_slot_booked`) resolve races atomically, `cancel_appointment` and `reschedule_appointment` with `SELECT ... FOR UPDATE` and targeted `SQLSTATE 23505` / `40P01` conflict mapping, and advisory-locked (`pg_advisory_xact_lock`) schedule mutation guards (`add_time_off`, `set_schedule_override`, `replace_working_hours`).
-- **Idempotent 24/7 seed & PostgreSQL test suite:** Built deterministic UUID seeding (`python -m app.db.seed`) covering all 336 weekly 30-minute slots across 5 doctors plus Kenyan public holidays (`holidays.KE`), alongside 51 tests including 5 multi-threaded concurrency tests executed 10x back-to-back against real PostgreSQL.
+- **Idempotent 24/7 seed & PostgreSQL test suite:** Built deterministic UUID seeding (`python -m app.db.seed`) covering all 336 weekly 30-minute slots across 5 doctors plus Kenyan public holidays (`holidays.KE`), alongside 53 tests including 5 multi-threaded concurrency tests executed 10x back-to-back against real PostgreSQL.
 
 #### Pitfalls Caught & Resolved During Build
 - **FastAPI `Depends`/`Query` linting (`B008`):** Ruff flagged `Depends(...)` and `Query(...)` in function parameter defaults; switching route signatures to modern `Annotated[..., Depends(...)]` / `Annotated[..., Query(...)]` resolved all warnings cleanly without suppressing lint rules.
@@ -366,4 +366,20 @@ This section is a living engineering log updated at the end of each phase to cap
   - **Sub-microsecond ISO-8601 truncation:** Rejected timestamps with `> 6` fractional second digits (`r"[.,]\d{7,}"`) before `datetime.fromisoformat()` so values like `10:00:00.0000001+03:00` return `422` instead of silently truncating to `.000000`.
   - **True HTTP & post-lock concurrency tests:** Upgraded `test_simultaneous_booking_one_201_one_409` to run concurrent HTTP `POST /appointments` requests synchronized in `before_flush`, and synchronized `test_reschedule_swap_never_500` after `SELECT ... FOR UPDATE` row locks so PostgreSQL's lock/deadlock path is deterministically exercised.
 
-<!-- Phase 3 will append a matching subsection here -->
+### Phase 3: Docker, CI/CD & Deployment Prep
+
+#### Research and Insights
+- **Render Docker stage selection & `$PORT` binding:** Render builds the final stage of a multi-stage `Dockerfile` and injects `$PORT` at runtime, requiring `uvicorn` to bind `0.0.0.0:${PORT:-8000}` via a shell-expanded `CMD` so environment interpolation works while still using `exec` to keep `uvicorn` as PID 1 for graceful `SIGTERM` handling.
+- **Neon pooled vs direct migrations in container startup:** Separating `DATABASE_URL` (pooled) and `DIRECT_DATABASE_URL` (unpooled) lets `scripts/start.sh` run `alembic upgrade head` safely before starting `uvicorn` on Render Free tier, while paid tiers can keep the default runtime `CMD` and move `alembic upgrade head` to Render's Pre-Deploy Command.
+- **Zero-dependency test DB provisioning in GitHub Actions:** Because `psycopg` is already installed with the project's dependencies, creating `clinic_test` in CI via `psycopg.connect(..., autocommit=True)` avoids installing `postgresql-client` via `apt-get` and works deterministically on every `ubuntu-latest` runner.
+
+#### Mistakes and Pitfalls Caught Early
+- **`.dockerignore` excluding `README.md`:** `pyproject.toml` declares `readme = "README.md"`, so excluding `README.md` in `.dockerignore` would have broken `pip install .` during `docker build`. Keeping `README.md` in the build context while excluding `docs/` avoids build failures without bloating the image.
+- **Non-root `appuser` and pytest cache writes:** Running the `dev` stage as non-root `appuser` over a root-owned `/app` working directory causes pytest's cacheprovider to warn or fail when creating `.pytest_cache`. Setting `CMD ["pytest", "-q", "-p", "no:cacheprovider"]` eliminates filesystem writes in the test container.
+- **Host PostgreSQL port collision (`5432`):** Binding Compose's `db` service to host port `5432` conflicts with other local PostgreSQL containers. Defaulting to `${POSTGRES_PORT:-55432}:5432` (matching `.env.example`) prevents accidental port collisions while still allowing overrides.
+- **Render Auto-Deploy bypassing CI:** Leaving Render Auto-Deploy enabled would deploy pushes to `main` even if GitHub Actions fails. Disabling Auto-Deploy and triggering `RENDER_DEPLOY_HOOK_URL` (with `&ref=${GITHUB_SHA}`) only in a `deploy` job with `needs: test` and `concurrency: { group: render-deploy-main, cancel-in-progress: false }` guarantees only tested commits deploy.
+
+#### Pivotal Decisions and Why
+- **Multi-stage `Dockerfile` (`base` → `dev` → `runtime` last):** Keeps production images free of dev dependencies (`pytest`, `httpx`, `ruff`) and `tests/` while letting Render build the final `runtime` stage directly without requiring custom target configuration.
+- **Dedicated `test` profile in `docker-compose.yml` + `initdb` SQL script:** Initializing `clinic_test` via `docker/initdb/01-create-test-db.sql` and running tests via `docker compose --profile test run --rm test` keeps normal `docker compose up` lean while giving contributors one-command containerized test execution against an isolated `_test` database.
+- **Migration-free default `CMD` + explicit `scripts/start.sh`:** Avoids running migrations inside every scaled replica automatically on multi-instance paid deployments, while still giving local Docker Compose and Render Free tier a single reliable `sh scripts/start.sh` entrypoint.
