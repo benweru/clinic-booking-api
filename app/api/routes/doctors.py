@@ -17,7 +17,7 @@ from app.schemas.doctor import (
     WorkingHoursResponse,
     format_minutes_hhmm,
 )
-from app.schemas.errors import ErrorResponse, UnprocessableResponse
+from app.schemas.errors import CONFLICT, MALFORMED_BODY, NOT_FOUND, RULE_VIOLATION
 from app.services.booking import list_available_slots
 from app.services.directory import list_doctors_with_working_hours
 from app.services.schedule import add_time_off
@@ -53,13 +53,7 @@ def list_doctors(
 @router.get(
     "/{doctor_id}/availability",
     response_model=DoctorAvailabilityResponse,
-    responses={
-        404: {"model": ErrorResponse, "description": "Doctor not found"},
-        422: {
-            "model": UnprocessableResponse,
-            "description": "Invalid doctor ID or date parameter",
-        },
-    },
+    responses={**NOT_FOUND, **RULE_VIOLATION},
 )
 def get_doctor_availability(
     doctor_id: UUID,
@@ -83,17 +77,7 @@ def get_doctor_availability(
     "/{doctor_id}/time-off",
     response_model=DoctorTimeOffResponse,
     status_code=status.HTTP_201_CREATED,
-    responses={
-        404: {"model": ErrorResponse, "description": "Doctor not found"},
-        409: {
-            "model": ErrorResponse,
-            "description": "Conflicts with active bookings or would leave the clinic unstaffed",
-        },
-        422: {
-            "model": UnprocessableResponse,
-            "description": "Validation or time-off rule violation",
-        },
-    },
+    responses={**MALFORMED_BODY, **NOT_FOUND, **CONFLICT, **RULE_VIOLATION},
 )
 def create_doctor_time_off(
     doctor_id: UUID,
