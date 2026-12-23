@@ -2,7 +2,7 @@
 
 A concurrency-safe REST API for a 24/7 clinic appointment booking system built with **FastAPI**, **PostgreSQL (Neon)**, **SQLAlchemy**, and **Alembic**.
 
-> **Project Status:** Phase 1 complete (System Design). Application code, database migrations, test suite, Docker setup, and CI/CD follow in Phases 2 and 3.  
+> **Project Status:** Phase 2 complete (API, Migrations, Seed Data & Tests). Docker setup, CI/CD, and Render deployment follow in Phase 3.  
 > **Live API:** _Pending deployment (Phase 3)_
 
 ---
@@ -59,3 +59,7 @@ Detailed, phase-by-phase engineering notes (research insights, pitfalls caught d
 - Caught a subtle `TIME '24:00:00'` Python/PostgreSQL boundary issue when designing 24/7 shifts and resolved it cleanly with local minutes-since-midnight (`0..1440`).
 - Tightened concurrency safety beyond basic booking conflicts to also cover concurrent cancellations (`SELECT ... FOR UPDATE`), specific `UniqueViolation` (`23505`) constraint mapping, and an advisory-locked minimum-1-doctor coverage guard for holidays and time off.
 - Aligned API and database validation rules early (1-hour notice in availability, non-whitespace cancellation reason `CHECK` via `~ '\S'`, and half-open Nairobi midnight range queries).
+
+**Phase 2 highlights:**
+- Delivered all 6 REST endpoints, zero-drift Alembic migration (`alembic check` clean), idempotent 5-doctor 24/7 + Kenyan holiday seeder, and 51 PostgreSQL-backed tests (including 5 multi-threaded concurrency tests passing 10x in a row).
+- Replaced Pydantic's permissive default datetime coercion with strict ISO-8601 timezone-aware parsing (`StrictAwareDatetime`) and adopted FastAPI `Annotated` dependencies for clean Ruff compliance.
