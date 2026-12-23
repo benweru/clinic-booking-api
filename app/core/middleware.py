@@ -14,7 +14,7 @@ def _resolve_request_id(scope: Scope) -> str:
     for header_name, header_value in scope.get("headers", []):
         if header_name.lower() == b"x-request-id":
             try:
-                candidate = header_value.decode("latin-1").strip()
+                candidate: str = header_value.decode("latin-1").strip()
             except Exception:
                 break
             if _VALID_REQUEST_ID_RE.fullmatch(candidate):
