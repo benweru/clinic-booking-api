@@ -23,13 +23,6 @@ class Appointment(Base):
             name="ck_appointments_cancellation_invariant",
         ),
         Index(
-            "uq_doctor_slot_booked",
-            "doctor_id",
-            "start_time",
-            unique=True,
-            postgresql_where=text("status = 'booked'"),
-        ),
-        Index(
             "uq_patient_slot_booked",
             "patient_id",
             "start_time",
