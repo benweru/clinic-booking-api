@@ -89,3 +89,19 @@ fail_under = 92
 precision = 2
 show_missing = true
 skip_covered = true
+
+# Weekly mutation testing. mutmut itself is not a project dependency; CI installs
+# the version pinned in ci/tools.env. source_paths must be the package so imports
+# still work; only_mutate limits which files are changed.
+[tool.mutmut]
+source_paths = ["app"]
+only_mutate = [
+    "app/services/booking.py",
+    "app/services/idempotency.py",
+    "app/services/schedule.py",
+]
+also_copy = ["alembic", "alembic.ini", "scripts", "ci"]
+pytest_add_cli_args_test_selection = ["tests"]
+# mutmut closes pytest's captured stdout; alembic check then writes to a closed file.
+pytest_add_cli_args = ["-s"]
+

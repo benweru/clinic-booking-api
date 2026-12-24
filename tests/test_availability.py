@@ -5,7 +5,14 @@ from fastapi.testclient import TestClient
 from sqlalchemy.orm import Session
 
 from app.core.time import NAIROBI_TZ
-from app.db.seed import DOCTOR_A_ID, DOCTOR_B_ID, DOCTOR_D_ID, PATIENT_1_ID
+from app.db.seed import (
+    DOCTOR_A_ID,
+    DOCTOR_B_ID,
+    DOCTOR_D_ID,
+    DOCTOR_E_ID,
+    PATIENT_1_ID,
+    PATIENT_2_ID,
+)
 from app.services.schedule import add_time_off, set_schedule_override
 from tests.conftest import FROZEN_NOW
 
@@ -132,6 +139,42 @@ def test_availability_nairobi_midnight_bounds(client: TestClient) -> None:
     starts_d = [s["start_time"] for s in resp_d.json()["slots"]]
     assert "2027-01-04T23:30:00+03:00" not in starts_d
     assert starts_d[-1] == "2027-01-04T23:00:00+03:00"
+
+
+def test_availability_booked_slot_is_scoped_to_that_doctor(client: TestClient) -> None:
+    # Wednesday 2027-01-06: Dr. B and Dr. E both work 08:00-16:00.
+    booked = client.post(
+        "/appointments",
+        json={
+            "doctor_id": str(DOCTOR_B_ID),
+            "patient_id": str(PATIENT_1_ID),
+            "start_time": "2027-01-06T10:00:00+03:00",
+        },
+    )
+    assert booked.status_code == 201
+
+    other = client.get(f"/doctors/{DOCTOR_E_ID}/availability", params={"date": "2027-01-06"})
+    assert other.status_code == 200
+    other_starts = [s["start_time"] for s in other.json()["slots"]]
+    assert "2027-01-06T10:00:00+03:00" in other_starts
+
+    booked_doctor = client.get(
+        f"/doctors/{DOCTOR_B_ID}/availability",
+        params={"date": "2027-01-06"},
+    )
+    booked_starts = [s["start_time"] for s in booked_doctor.json()["slots"]]
+    assert "2027-01-06T10:00:00+03:00" not in booked_starts
+
+    # The other doctor can still take that same clock time.
+    still_free = client.post(
+        "/appointments",
+        json={
+            "doctor_id": str(DOCTOR_E_ID),
+            "patient_id": str(PATIENT_2_ID),
+            "start_time": "2027-01-06T10:00:00+03:00",
+        },
+    )
+    assert still_free.status_code == 201
 
 
 def test_availability_past_date_invalid_date_unknown_doctor_and_holidays(
