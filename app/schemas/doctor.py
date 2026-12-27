@@ -7,6 +7,7 @@ from app.schemas.common import (
     NairobiDatetime,
     StrictAwareDatetime,
     documented_text,
+    require_max_length,
     require_storable_text,
 )
 
@@ -52,11 +53,10 @@ class DoctorTimeOffRequest(BaseModel):
     @classmethod
     def _validate_reason(cls, value: str) -> str:
         require_storable_text(value, "Time-off reason")
+        require_max_length(value, 500, "Time-off reason")
         trimmed = value.strip()
         if not trimmed:
             raise ValueError("Time-off reason must not be empty or whitespace")
-        if len(trimmed) > 500:
-            raise ValueError("Time-off reason must not exceed 500 characters")
         return trimmed
 
     @model_validator(mode="after")

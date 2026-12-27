@@ -6,6 +6,7 @@ from app.schemas.common import (
     NairobiDatetime,
     StrictAwareDatetime,
     documented_text,
+    require_max_length,
     require_storable_text,
 )
 
@@ -23,11 +24,10 @@ class CancelAppointmentRequest(BaseModel):
     @classmethod
     def _validate_reason(cls, value: str) -> str:
         require_storable_text(value, "Cancellation reason")
+        require_max_length(value, 500, "Cancellation reason")
         trimmed = value.strip()
         if not trimmed:
             raise ValueError("Cancellation reason must not be empty or whitespace")
-        if len(trimmed) > 500:
-            raise ValueError("reason must be at most 500 characters")
         return trimmed
 
 

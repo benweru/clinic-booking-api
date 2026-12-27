@@ -64,14 +64,68 @@ def test_availability_rejects_dates_not_in_documented_format(
     assert "YYYY-MM-DD" in resp.json()["detail"][0]["msg"]
 
 
-def test_padded_text_is_still_trimmed_and_accepted(client: TestClient) -> None:
-    """The documented maxLength must not turn into validation of the untrimmed value."""
+def test_padded_text_within_max_length_is_trimmed_and_accepted(client: TestClient) -> None:
     resp = client.post(
         "/patients",
-        json={"name": " " * 10 + "x" * 200, "email": " A@Example.com ", "phone": " 1 "},
+        json={"name": "  " + "x" * 196 + "  ", "email": " A@Example.com ", "phone": " 1 "},
     )
     assert resp.status_code == 201
-    assert resp.json()["name"] == "x" * 200
+    assert resp.json()["name"] == "x" * 196
+
+
+@pytest.mark.parametrize(
+    ("payload", "field"),
+    [
+        (
+            {"name": " " * 10 + "x" * 200, "email": "a@example.com", "phone": "1"},
+            "name",
+        ),
+        (
+            {"name": "A", "email": " a@example.com" + "x" * 250, "phone": "1"},
+            "email",
+        ),
+        (
+            {"name": "A", "email": "a@example.com", "phone": " " + "1" * 50},
+            "phone",
+        ),
+    ],
+    ids=["name", "email", "phone"],
+)
+def test_padded_patient_text_over_max_length_is_rejected(
+    client: TestClient, payload: dict[str, str], field: str
+) -> None:
+    resp = client.post("/patients", json=payload)
+    assert resp.status_code == 422
+    assert resp.json()["detail"][0]["loc"] == ["body", field]
+
+
+def test_padded_cancel_reason_over_max_length_is_rejected(client: TestClient) -> None:
+    booked = client.post(
+        "/appointments",
+        json={
+            "doctor_id": str(DOCTOR_B_ID),
+            "patient_id": str(PATIENT_1_ID),
+            "start_time": "2027-01-04T10:00:00+03:00",
+        },
+    )
+    assert booked.status_code == 201
+    resp = client.patch(
+        f"/appointments/{booked.json()['id']}/cancel",
+        json={"reason": "   " + ("b" * 500) + "   "},
+    )
+    assert resp.status_code == 422
+
+
+def test_padded_time_off_reason_over_max_length_is_rejected(client: TestClient) -> None:
+    resp = client.post(
+        f"/doctors/{DOCTOR_B_ID}/time-off",
+        json={
+            "start_time": "2027-01-10T09:00:00+03:00",
+            "end_time": "2027-01-10T10:00:00+03:00",
+            "reason": "   " + ("b" * 500) + "   ",
+        },
+    )
+    assert resp.status_code == 422
 
 
 @pytest.mark.parametrize(
