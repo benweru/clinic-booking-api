@@ -42,7 +42,9 @@ if ! digest=$(crane digest "${repository}:production" 2>"$errors"); then
 fi
 
 echo "Production image ${repository}@${digest}"
-crane pull --format=oci "${repository}@${digest}" /out/image.tar
-tar -xf "$workdir/image.tar" -C "$layout"
+# --format=oci writes an OCI layout directory (index.json, oci-layout, blobs/), which is
+# what ci/image-digest.sh and ci/scan-image.sh already consume. It is not a tar archive.
+crane pull --format=oci "${repository}@${digest}" /out/image
+cp -a "$workdir/image/." "$layout/"
 ci/image-digest.sh "$layout" "$digest"
 ci/scan-image.sh "$layout" "$report"
