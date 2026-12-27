@@ -3,7 +3,8 @@
 A concurrency-safe REST API for a 24/7 clinic appointment booking system built with **FastAPI**, **PostgreSQL (Neon)**, **SQLAlchemy**, and **Alembic**.
 
 > **Project Status:** Phase 6 complete (API, Migrations, Seed Data, Production Hardening, Observability, Keyset History Pagination, Audit Hardening, Tests, Docker, CI/CD & Live Deployment).  
-> **Live API:** [https://clinic-booking-api-pau2.onrender.com](https://clinic-booking-api-pau2.onrender.com) ([OpenAPI Docs](https://clinic-booking-api-pau2.onrender.com/docs) · [Health](https://clinic-booking-api-pau2.onrender.com/health) · [Readiness](https://clinic-booking-api-pau2.onrender.com/health/ready))
+> **Live API:** [https://clinic-booking-api-pau2.onrender.com](https://clinic-booking-api-pau2.onrender.com) ([OpenAPI Docs](https://clinic-booking-api-pau2.onrender.com/docs) · [Health](https://clinic-booking-api-pau2.onrender.com/health) · [Readiness](https://clinic-booking-api-pau2.onrender.com/health/ready))  
+> Hosted on Render Free: the service sleeps after 15 minutes of inactivity, and the first request can take about 25–30 seconds to wake up.
 
 [![CI](https://github.com/benweru/clinic-booking-api/actions/workflows/ci-cd.yml/badge.svg)](https://github.com/benweru/clinic-booking-api/actions/workflows/ci-cd.yml)
 
@@ -25,7 +26,7 @@ Details and local commands: [docs/ci-cd.md](docs/ci-cd.md).
 
 - **API & Validation:** Python 3.12, FastAPI, Pydantic
 - **Database & Migrations:** PostgreSQL 16 (Neon in production), SQLAlchemy, Alembic
-- **Testing & Quality:** pytest (191 PostgreSQL-backed tests, including multi-threaded concurrency, idempotency, and `EXPLAIN` index tests), branch coverage, strict mypy, Ruff, Squawk
+- **Testing & Quality:** pytest (245 PostgreSQL-backed tests, including multi-threaded concurrency, idempotency, and `EXPLAIN` index tests), branch coverage, strict mypy, Ruff, Squawk
 - **Observability:** Pure ASGI `X-Request-ID` propagation, single-line structured JSON request logging, `/health` liveness + `/health/ready` DB readiness probe
 - **Infrastructure & CI/CD:** Docker, Docker Compose, GitHub Actions, Render
 
@@ -111,21 +112,19 @@ docker compose up -d --wait db
 # 2. Configure environment variables (defaults match localhost:55432)
 cp .env.example .env
 
-# 3. Create a Python 3.12 venv and install dependencies
-python3.12 -m venv .venv
-source .venv/bin/activate
-pip install -e ".[dev]"
+# 3. Install locked dependencies with uv (same installer CI uses)
+uv sync --locked --extra dev
 
 # 4. Run migrations and seed the database
-alembic upgrade head
-python -m app.db.seed
+uv run alembic upgrade head
+uv run python -m app.db.seed
 
 # 5. Start the API locally with auto-reload
-uvicorn app.main:app --reload
+uv run uvicorn app.main:app --reload
 
 # 6. Run tests and linter
-pytest -q
-ruff check .
+uv run pytest -q
+uv run ruff check .
 ```
 
 Interactive OpenAPI docs are available at `http://127.0.0.1:8000/docs`.
@@ -216,66 +215,31 @@ python3 scripts/demo_concurrency.py --base-url https://clinic-booking-api-pau2.o
 
 ---
 
-## CI/CD & Render + Neon Deployment
+## CI/CD
 
-### GitHub Actions Pipeline (`.github/workflows/ci-cd.yml`)
+The live API is [https://clinic-booking-api-pau2.onrender.com](https://clinic-booking-api-pau2.onrender.com). Only `main` deploys, and only after `ci-ok` passes.
 
-- **On every Pull Request to `main` and push to `main`:**
-  - `checks` spins up a PostgreSQL 16 service container, installs the versions pinned in `uv.lock` (`uv sync --locked --extra dev`), runs `ruff check .` and `ruff format --check .`, applies `alembic upgrade head` + `alembic check`, and runs `python -m app.db.seed`.
-  - `quality` (`quality.yml`) runs strict `mypy`, the full `pytest` suite with a branch coverage floor, and two gates for new migrations: a Squawk lint of their SQL, and an upgrade of a seeded database that must keep every row. It also reviews new dependencies for high-severity vulnerabilities, which GitHub supports only on public repositories; until then that job passes with a notice.
-  - `workflow-lint` runs `actionlint` and `zizmor`, and verifies `.github/workflows/actions.lock`, which pins every action to a commit.
-  - `image` (`.github/workflows/image.yml`) builds the runtime image once, starts it against PostgreSQL, checks `/version`, runs the booking race and Schemathesis, and scans it with Grype. On `main` it then publishes that same image to GHCR by digest.
-  - `ci-ok` passes only if every job above succeeded. A skipped or cancelled job counts as a failure.
-- **On push to `main`:** Only after `ci-ok` passes does the `deploy` job run, in the `production` environment and the non-cancelling `render-deploy-main` group. It verifies the image's build attestation, asks Render to deploy that exact digest, waits for `/version` to report the commit, runs read-only smoke tests, and only then moves the `production` image tag. If the new version goes live but fails its smoke tests, it redeploys the previous `production` image, but only when both images have the same Alembic head. The job stays red either way.
-- **Nightly and weekly:** `nightly.yml` repeats the race tests, runs a longer Schemathesis pass, and rescans the `production` image. `mutation.yml` mutation-tests booking, idempotency and schedule coverage and is non-blocking. Both run from `main` after merge. See [docs/ci-cd.md](docs/ci-cd.md).
+On every pull request, GitHub Actions runs lint, migrations, types, tests, workflow lint, and a build of the runtime image. That image is started against PostgreSQL, raced, fuzzed, and scanned before merge. On `main`, the same digest is published, attested, deployed to Render, and smoke-tested.
 
-After changing dependencies in `pyproject.toml`, run `uv lock` and commit `uv.lock`. After adding or changing a `uses:` line, run `gh actions-lock` ([extension](https://github.com/github/gh-actions-lock)) and commit `actions.lock`. CI fails if either file is out of date.
-
-`uv lock` ignores releases less than 7 days old (`exclude-newer` in `pyproject.toml`). This also blocks Dependabot security updates to a version that new. To take an urgent fix sooner:
-
-1. Add an exception under `[tool.uv]`, with a comment linking the advisory: `exclude-newer-package = { somepackage = false }`. List companion packages too, such as `psycopg` and `psycopg-binary`.
-2. Run `uv lock --upgrade-package somepackage` and commit `pyproject.toml` and `uv.lock` together.
-3. Once the release is 7 days old, remove the exception, run `uv lock` and commit both files again.
-
-To run the migration gates locally before opening a PR (the second one recreates `clinic_upgrade_test`):
-
-```bash
-python -m scripts.migration_gate lint --base origin/main
-python -m scripts.migration_gate upgrade-test --base origin/main
-```
-
-### Render + Neon Production Setup
-
-1. **Create a Neon PostgreSQL project** and copy both connection strings (using the `postgresql+psycopg://` driver prefix):
-   - `DATABASE_URL` — Neon **pooled** connection string (used by FastAPI workers).
-   - `DIRECT_DATABASE_URL` — Neon **direct (unpooled)** connection string (used by Alembic migrations).
-2. **Point the existing Render Web Service at the GHCR image** (Settings > Build > Source). Image-backed services do not auto-deploy when a tag moves; GitHub Actions triggers each deploy through the deploy hook, passing the exact digest as `imgURL`. After the first verified deploy has moved the `production` tag, set the service image to `ghcr.io/benweru/clinic-booking-api:production` so a restart pulls the last image that passed its smoke tests. Until that tag exists, use the digest or commit tag that `main` published:
-   - **Runtime:** a prebuilt image. The image runs as non-root `appuser` and binds uvicorn to `0.0.0.0:$PORT`.
-   - **Health Check Path:** `/health`
-   - **Environment Variables:** Set `DATABASE_URL` and `DIRECT_DATABASE_URL`. Leave `GIT_SHA` unset so `/version` reports the commit baked into the image.
-   - **Migrations:**
-     - On **Render Free tier** (no Pre-Deploy Command): set **Docker Command** to `sh scripts/start.sh` so migrations run before uvicorn starts.
-     - On **paid Render tiers**: leave the default Dockerfile `CMD` and set **Pre-Deploy Command** to `alembic upgrade head`.
-3. **Wire the GitHub Actions Deploy Hook:** Copy the Render service's **Deploy Hook URL** and save it as the `RENDER_DEPLOY_HOOK_URL` secret of the `production` environment in GitHub, limited to `main`. Image-backed services reject a Git `ref` and expect a URL-encoded `imgURL`.
-4. **Seed Neon once:** After the first deploy finishes running migrations, seed Neon from your local machine (Render Free tier has no SSH or dashboard shell):
-   ```bash
-   DATABASE_URL="<neon-pooled-url>" DIRECT_DATABASE_URL="<neon-direct-url>" python -m app.db.seed
-   ```
-   (Safe to re-run — seeding is idempotent and preserves any customized doctor working hours.)
+Pipeline details, local gate commands, and Render + Neon setup: [docs/ci-cd.md](docs/ci-cd.md).
 
 ---
 
 ## AI Reflection
 
-I built this project using a structured 4-stage multi-agent workflow — **Planner → Adversarial Plan Reviewer → Builder → Code Reviewer** — where each phase plan was critiqued before implementation and major changes went through an independent review pass before merging to `main`. Treating AI as specialized teammates (one designing and shipping, the other actively trying to break assumptions) produced far better engineering than prompting for code in one shot.
+I used a four-stage multi-agent workflow — Planner, Adversarial Plan Reviewer, Builder, and Code Reviewer — and I still owned the booking rules, the holiday coverage decision, and what actually shipped.
 
-Six concrete moments from this repo show where that workflow actually paid off — and where human judgment still had to steer it:
+1. **What did you use AI for across the four sections?**  
+   For system design, AI drafted the schema, timezone rules, and concurrency trade-offs, then an adversarial review pass challenged the first plan. For the API and tests, AI implemented FastAPI routes, Alembic migrations, seed data, and the PostgreSQL suite, including the concurrency cases. For Docker and CI/CD, AI wrote the image, Compose setup, GitHub Actions gates, and later the digest deploy path. For this reflection, AI helped organize the engineering log; the judgments below are mine.
 
-1. **The `24:00:00` midnight trap.** Early on, I pushed to make the clinic genuinely 24/7 with a minimum-1-doctor coverage invariant across weekends and Kenyan public holidays. My first draft modeled `WorkingHours` with PostgreSQL `TIME` columns (`16:00:00` to `24:00:00`). During adversarial plan review, I caught that while PostgreSQL accepts `TIME '24:00:00'`, Python's `datetime.time` caps at `23:59:59.999999` — so evening shifts would either crash on deserialization or silently drop the `23:30–00:00` slot. Pivoting to local minutes since midnight (`0..1440`, multiples of 30) eliminated the boundary bug completely and made `format_minutes_hhmm(1440) -> "24:00"` trivial.
-2. **Real bugs caught by adversarial code review before `main`.** Even with green tests, the Code Reviewer stage caught subtle production hazards: mapping psycopg3's `orig.sqlstate` instead of psycopg2's `pgcode`, rejecting >6 fractional second digits (`10:00:00.0000001+03:00`) before Python's `datetime.fromisoformat()` could silently truncate them, calling `db.refresh()` *before* `db.commit()` so post-commit updates couldn't race into responses, avoiding raw exception tracebacks in request logs (logging only `error_type` so SQL bind parameters containing emails or idempotency keys never leak), and adding a `pg_advisory_xact_lock_shared` lock on bookings/reschedules so they stay 100% parallel with each other while serializing cleanly against exclusive `add_time_off` mutations.
-3. **Why idempotency keys race on the booking index first.** While planning Phase 4's Stripe-style `Idempotency-Key` support, it looked tempting to only handle `UniqueViolation` on `pk_idempotency_keys`. Tracing the actual execution order under `READ COMMITTED` revealed a sharper truth: two identical concurrent retries both miss the initial key lookup and collide on `uq_doctor_slot_booked` (or `uq_patient_slot_booked`) *before* either loser ever touches `idempotency_keys`. Rolling back first so the subsequent `SELECT` runs in a fresh `READ COMMITTED` snapshot — and then re-checking `idempotency_keys` before falling through to `409 Conflict` — turned what would have been a false `409` on concurrent retries into a clean `201` replay with `Idempotency-Replayed: true`.
-4. **Deliberately rejecting GiST exclusion indexes (`EXCLUDE USING gist` / `tstzrange`) for fixed 30-minute slots.** It is easy to reach for `btree_gist` and `EXCLUDE USING gist` over `tstzrange(start_time, end_time)` because it sounds more general. I intentionally passed on it: for fixed 30-minute slots aligned to `:00`/`:30`, B-tree partial unique indexes on `(doctor_id, start_time)` and `(patient_id, start_time)` already guarantee zero overlaps with simpler operations and without paying GiST write/maintenance overhead on every booking mutation. Instead of paying that tax prematurely, I documented `EXCLUDE USING gist` on `tstzrange` + `SQLSTATE 23P01` mapping as the exact migration path if the clinic ever introduces variable-length visits.
-5. **Where my own engineering judgment led the system.** AI is great at enumerating patterns, but it will happily over-engineer or take shortcuts if you don't hold the line. I insisted on keeping the clinic open 24/7 on holidays (minimum-1-doctor advisory lock) instead of taking the easy path of closing on holidays, drew a strict boundary between Day-1 foundations (partial unique indexes, functional `lower(email)` uniqueness, capped pagination, pooled vs direct Neon URLs) and YAGNI scale features (deferring GiST exclusion constraints until variable durations are actually needed, while implementing keyset cursor pagination once I added the real full-history endpoint), required real PostgreSQL `threading.Barrier` concurrency tests instead of SQLite mocks, and kept the codebase small and readable enough that I can explain every module line-by-line.
-6. **Nightly failures the pull-request pipeline missed.** After the scheduled workflow landed on `main`, Nightly failed three days running. The production rescan treated Crane's `--format=oci` output as a tar archive, but Crane writes an OCI layout directory, so `tar` died with `Cannot read: Is a directory`. Separately, Nightly Schemathesis, with a fresh seed and 300 examples, caught a trim-then-length mismatch the pull-request seed never hit: OpenAPI advertised `maxLength` on the raw string, while validators trimmed first and then accepted padded over-length input. I fixed the rescan to consume the same OCI layout the other image scripts already use, and made validation reject request strings longer than the published `maxLength` before trimming. A green scheduled Nightly run still has to be confirmed on `main`.
+2. **One example where an AI suggestion improved the work, and what you prompted it with.**  
+   The original brief asked for: *"Race-condition-safe double-booking prevention using a PostgreSQL partial unique index on `(doctor_id, start_time) WHERE status = 'booked'` (explain why an app-level check alone is not enough, and how this lets cancelled slots become bookable again)."*  
+   The design pass turned that into the actual invariant: a `SELECT` before `INSERT` cannot close the race under `READ COMMITTED`, so the database index has to reject the second booking, and cancelled rows must drop out of the index so the slot can be booked again. That became `uq_doctor_slot_booked`, later matched by `uq_patient_slot_booked`, and the concurrency tests that prove one `201` and the rest `409`.
+
+3. **One example where AI output was wrong or incomplete, and how you caught it.**  
+   After another agent expanded the pipeline, Nightly failed three days running. The production rescan treated Crane's `--format=oci` output as a tar archive, but Crane writes an OCI layout directory, so `tar` died with `Cannot read: Is a directory`. Separately, Nightly Schemathesis, with a fresh seed and 300 examples, found that validators trimmed first and then accepted padded input longer than the published `maxLength`. The pull-request seed never hit either miss. I caught them from the failed scheduled runs, not from the green PR checks. The rescan now consumes the OCI layout, and request text longer than `maxLength` is rejected before trimming. The fix is on `main` at `3dfa01d`. The last three scheduled Nightly runs failed on `c0ba55f`. The next scheduled run has not happened yet.
+
+4. **Two decisions you made without AI, and why you trusted your own judgment.**  
+   I kept the clinic open 24/7 on Kenyan public holidays, with at least one doctor on every 30-minute slot. Closing on holidays would have been the easier generated default, and it would have broken the coverage rule I actually wanted. I also kept B-tree partial unique indexes instead of `EXCLUDE USING gist` over `tstzrange`. For fixed 30-minute slots aligned to `:00`/`:30`, equality on `(doctor_id, start_time)` already prevents overlaps, and GiST would add extension and write cost without buying correctness. I trusted those calls because they follow from the clinic rules and the slot model, not from whichever pattern an AI draft preferred.
 
 The full phase-by-phase engineering log is maintained in **[docs/system-design.md#6-ai-reflection--engineering-log](docs/system-design.md#6-ai-reflection--engineering-log)**.
