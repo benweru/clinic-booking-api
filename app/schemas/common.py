@@ -21,15 +21,21 @@ EMAIL_PATTERN = rf"^[^@{_BLANK}]+@[^@{_BLANK}]+\.[^@{_BLANK}]+$"
 def documented_text(
     max_length: int | None = None, pattern: str = TEXT_PATTERN
 ) -> dict[str, JsonValue]:
-    """Describe a trimmed, non-blank, NUL-free string in OpenAPI without changing validation.
+    """Describe a trimmed, non-blank, NUL-free string in OpenAPI.
 
-    Length is enforced after trimming, so Field(max_length=...) would reject padded input that
-    the validators accept.
+    maxLength applies to the request string as sent, matching JSON Schema. Validators reject
+    over-length input before trimming, then store the trimmed value.
     """
     schema: dict[str, JsonValue] = {"minLength": 1, "pattern": pattern}
     if max_length is not None:
         schema["maxLength"] = max_length
     return schema
+
+
+def require_max_length(value: str, max_length: int, label: str) -> None:
+    """Reject a request string longer than the published maxLength, before trimming."""
+    if len(value) > max_length:
+        raise ValueError(f"{label} must not exceed {max_length} characters")
 
 
 def require_storable_text(value: str, label: str) -> None:
@@ -102,9 +108,9 @@ def validate_idempotency_key(value: str | None) -> str | None:
         return None
     if "\x00" in value:
         raise RuleViolationError("Idempotency-Key must not contain NUL characters")
+    if len(value) > 255:
+        raise RuleViolationError("Idempotency-Key must not exceed 255 characters")
     trimmed = value.strip()
     if not trimmed:
         raise RuleViolationError("Idempotency-Key must not be empty or whitespace")
-    if len(trimmed) > 255:
-        raise RuleViolationError("Idempotency-Key must not exceed 255 characters")
     return trimmed

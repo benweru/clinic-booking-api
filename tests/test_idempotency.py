@@ -218,7 +218,7 @@ def test_idempotency_key_header_validation(client: TestClient) -> None:
         "start_time": "2027-01-04T10:00:00+03:00",
     }
 
-    for bad_key in ("", "   ", "k" * 256):
+    for bad_key in ("", "   ", "k" * 256, " " + "k" * 255):
         resp = client.post("/appointments", json=payload, headers={"Idempotency-Key": bad_key})
         assert resp.status_code == 422
 

@@ -71,8 +71,14 @@ def test_cancel_reason_length_boundary(client: TestClient) -> None:
         f"/appointments/{appt2['id']}/cancel",
         json={"reason": "   " + ("b" * 500) + "   "},
     )
-    assert r_500_padded.status_code == 200
-    assert r_500_padded.json()["cancellation_reason"] == "b" * 500
+    assert r_500_padded.status_code == 422
+
+    r_padded_within_limit = client.patch(
+        f"/appointments/{appt2['id']}/cancel",
+        json={"reason": "  " + ("b" * 496) + "  "},
+    )
+    assert r_padded_within_limit.status_code == 200
+    assert r_padded_within_limit.json()["cancellation_reason"] == "b" * 496
 
 
 def test_cancel_unknown_appointment_returns_404(client: TestClient) -> None:
