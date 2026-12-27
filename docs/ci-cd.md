@@ -2,7 +2,7 @@
 
 The pipeline treats a double booking as the failure that must not ship. This page maps each guarantee to the gate that checks it and how to run that gate locally.
 
-Scheduled workflows (`nightly.yml`, `mutation.yml`) run only from `main` after they are merged. Until then, rehearse the commands below.
+Scheduled workflows (`nightly.yml`, `mutation.yml`) run only from `main`. Rehearse the commands below locally. A green scheduled run can be confirmed only after the workflow revision is on `main`.
 
 ## Pipeline
 
@@ -106,7 +106,7 @@ The repository is public. On `main`, `image.yml` stores build provenance and SBO
 - Several Schemathesis operations may answer `409` or `422` to schema-valid input. The reasons are in `ci/schemathesis.toml`. No check is disabled.
 - Grype ignores vulnerabilities that have no fix. Unfixed findings in the Debian base image can still be present.
 - The concurrency demo writes patient rows. It runs against the CI container, not against production.
-- Nightly and weekly workflows cannot be proven on GitHub until they exist on the default branch.
+- Nightly already runs on `main`. The first three scheduled runs failed because `crane pull --format=oci` writes an OCI layout directory, not a tar archive, and because Nightly Schemathesis found request strings that violated published `maxLength` but passed trim-then-length validation. A green scheduled Nightly run can be confirmed only after the fix is on `main`. Weekly mutation testing is scheduled for Monday 03:41 UTC and had not run yet as of 2026-12-27.
 - Mutation testing does not fail the weekly job when mutants survive. It also does not mutate HTTP handlers or migrations.
 
 ## What the audit found
