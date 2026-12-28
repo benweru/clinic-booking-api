@@ -2,7 +2,7 @@
 
 The pipeline treats a double booking as the failure that must not ship. This page maps each guarantee to the gate that checks it and how to run that gate locally.
 
-Scheduled workflows (`nightly.yml`, `mutation.yml`) run only from `main`. Rehearse the commands below locally. A green scheduled run can be confirmed only after the workflow revision is on `main`.
+Scheduled workflows (`nightly.yml`, `mutation.yml`) run only from `main`. Rehearse the commands below locally. The Nightly fix is on `main` at `3dfa01d`. The last three scheduled Nightly runs failed on `c0ba55f`. The next scheduled run has not happened yet.
 
 ## Pipeline
 
@@ -94,6 +94,42 @@ If smoke tests fail and the Alembic head is unchanged, the job redeploys the pre
 
 The repository is public. On `main`, `image.yml` stores build provenance and SBOM attestations. The deploy job verifies those attestations before it asks Render to deploy.
 
+## Lockfiles and urgent dependency updates
+
+After changing dependencies in `pyproject.toml`, run `uv lock` and commit `uv.lock`. After adding or changing a `uses:` line, run `gh actions-lock` ([extension](https://github.com/github/gh-actions-lock)) and commit `actions.lock`. CI fails if either file is out of date.
+
+`uv lock` ignores releases less than 7 days old (`exclude-newer` in `pyproject.toml`). This also blocks Dependabot security updates to a version that new. To take an urgent fix sooner:
+
+1. Add an exception under `[tool.uv]`, with a comment linking the advisory: `exclude-newer-package = { somepackage = false }`. List companion packages too, such as `psycopg` and `psycopg-binary`.
+2. Run `uv lock --upgrade-package somepackage` and commit `pyproject.toml` and `uv.lock` together.
+3. Once the release is 7 days old, remove the exception, run `uv lock` and commit both files again.
+
+To run the migration gates locally before opening a PR (the second one recreates `clinic_upgrade_test`):
+
+```bash
+python -m scripts.migration_gate lint --base origin/main
+python -m scripts.migration_gate upgrade-test --base origin/main
+```
+
+## Render + Neon production setup
+
+1. **Create a Neon PostgreSQL project** and copy both connection strings (using the `postgresql+psycopg://` driver prefix):
+   - `DATABASE_URL` — Neon **pooled** connection string (used by FastAPI workers).
+   - `DIRECT_DATABASE_URL` — Neon **direct (unpooled)** connection string (used by Alembic migrations).
+2. **Point the existing Render Web Service at the GHCR image** (Settings > Build > Source). Image-backed services do not auto-deploy when a tag moves; GitHub Actions triggers each deploy through the deploy hook, passing the exact digest as `imgURL`. After the first verified deploy has moved the `production` tag, set the service image to `ghcr.io/benweru/clinic-booking-api:production` so a restart pulls the last image that passed its smoke tests. Until that tag exists, use the digest or commit tag that `main` published:
+   - **Runtime:** a prebuilt image. The image runs as non-root `appuser` and binds uvicorn to `0.0.0.0:$PORT`.
+   - **Health Check Path:** `/health`
+   - **Environment Variables:** Set `DATABASE_URL` and `DIRECT_DATABASE_URL`. Leave `GIT_SHA` unset so `/version` reports the commit baked into the image.
+   - **Migrations:**
+     - On **Render Free tier** (no Pre-Deploy Command): set **Docker Command** to `sh scripts/start.sh` so migrations run before uvicorn starts.
+     - On **paid Render tiers**: leave the default Dockerfile `CMD` and set **Pre-Deploy Command** to `alembic upgrade head`.
+3. **Wire the GitHub Actions Deploy Hook:** Copy the Render service's **Deploy Hook URL** and save it as the `RENDER_DEPLOY_HOOK_URL` secret of the `production` environment in GitHub, limited to `main`. Image-backed services reject a Git `ref` and expect a URL-encoded `imgURL`.
+4. **Seed Neon once:** After the first deploy finishes running migrations, seed Neon from your local machine (Render Free tier has no SSH or dashboard shell):
+   ```bash
+   DATABASE_URL="<neon-pooled-url>" DIRECT_DATABASE_URL="<neon-direct-url>" python -m app.db.seed
+   ```
+   (Safe to re-run — seeding is idempotent and preserves any customized doctor working hours.)
+
 ## What is deliberately left out
 
 - **Kubernetes.** One free-tier web service does not need a cluster.
@@ -106,7 +142,7 @@ The repository is public. On `main`, `image.yml` stores build provenance and SBO
 - Several Schemathesis operations may answer `409` or `422` to schema-valid input. The reasons are in `ci/schemathesis.toml`. No check is disabled.
 - Grype ignores vulnerabilities that have no fix. Unfixed findings in the Debian base image can still be present.
 - The concurrency demo writes patient rows. It runs against the CI container, not against production.
-- Nightly already runs on `main`. The first three scheduled runs failed because `crane pull --format=oci` writes an OCI layout directory, not a tar archive, and because Nightly Schemathesis found request strings that violated published `maxLength` but passed trim-then-length validation. A green scheduled Nightly run can be confirmed only after the fix is on `main`. Weekly mutation testing is scheduled for Monday 03:41 UTC and had not run yet as of 2026-12-27.
+- Nightly already runs on `main`. The first three scheduled runs failed because `crane pull --format=oci` writes an OCI layout directory, not a tar archive, and because Nightly Schemathesis found request strings that violated published `maxLength` but passed trim-then-length validation. The fix is on `main` at `3dfa01d`. The last three scheduled Nightly runs failed on `c0ba55f`. The next scheduled run has not happened yet. Weekly mutation testing is scheduled for Monday 03:41 UTC and had not run yet as of 2026-12-27.
 - Mutation testing does not fail the weekly job when mutants survive. It also does not mutate HTTP handlers or migrations.
 
 ## What the audit found
