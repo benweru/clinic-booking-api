@@ -2,7 +2,7 @@
 
 The pipeline treats a double booking as the failure that must not ship. This page maps each guarantee to the gate that checks it and how to run that gate locally.
 
-Scheduled workflows (`nightly.yml`, `mutation.yml`) run only from `main`. Rehearse the commands below locally. The Nightly fix is on `main` at `3dfa01d`. The last three scheduled Nightly runs failed on `c0ba55f`. The next scheduled run has not happened yet.
+Scheduled workflows (`nightly.yml`, `mutation.yml`) run only from `main`. Rehearse the commands below locally. After the fix at `3dfa01d`, the scheduled [Nightly run on 2026-12-28](https://github.com/benweru/clinic-booking-api/actions/runs/52269981352) passed all three jobs on `dbf5173`.
 
 ## Pipeline
 
@@ -142,8 +142,9 @@ python -m scripts.migration_gate upgrade-test --base origin/main
 - Several Schemathesis operations may answer `409` or `422` to schema-valid input. The reasons are in `ci/schemathesis.toml`. No check is disabled.
 - Grype ignores vulnerabilities that have no fix. Unfixed findings in the Debian base image can still be present.
 - The concurrency demo writes patient rows. It runs against the CI container, not against production.
-- Nightly already runs on `main`. The first three scheduled runs failed because `crane pull --format=oci` writes an OCI layout directory, not a tar archive, and because Nightly Schemathesis found request strings that violated published `maxLength` but passed trim-then-length validation. The fix is on `main` at `3dfa01d`. The last three scheduled Nightly runs failed on `c0ba55f`. The next scheduled run has not happened yet. Weekly mutation testing is scheduled for Monday 03:41 UTC and had not run yet as of 2026-12-27.
+- Nightly is scheduled daily at 02:17 UTC, and GitHub can start scheduled runs hours late. The first three scheduled runs, from 2026-12-25 to 2026-12-27 on `c0ba55f`, failed because `crane pull --format=oci` writes an OCI layout directory, not a tar archive, and because Nightly Schemathesis found request strings that violated published `maxLength` but passed trim-then-length validation. The fix landed on `main` at `3dfa01d`. On 2026-12-28, the [first scheduled run after the fix](https://github.com/benweru/clinic-booking-api/actions/runs/52269981352) passed on `dbf5173`: all 20 concurrency and idempotency repeats, five container races, 2,105 Schemathesis cases with seed `592817215`, and the production rescan with no fixable high or critical findings.
 - Mutation testing does not fail the weekly job when mutants survive. It also does not mutate HTTP handlers or migrations.
+- The first weekly [mutation run on 2026-12-28](https://github.com/benweru/clinic-booking-api/actions/runs/52293939118) reported 100% (1,002 of 1,002 mutants killed), but that score is not reliable. `ci/mutation.sh` lets mutmut run one worker per CPU against the same `clinic_test` database. PostgreSQL logged 440 deadlocks during that phase, each involving the `TRUNCATE` that resets the tables between tests. A mutant whose tests fail from that interference is counted as killed. Running `mutmut run --max-children 1`, or giving each worker its own database, would remove the interference.
 
 ## What the audit found
 
